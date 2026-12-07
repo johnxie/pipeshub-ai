@@ -38,6 +38,8 @@ import {
 } from '../../crawling_manager/services/connector_schedule_orchestrator';
 import { ConnectorSyncBlock } from '../../crawling_manager/utils/schedule_config_mapper';
 import { RecordRelationService } from '../../knowledge_base/services/kb.relation.service';
+import { isMcpRelay, relayKey } from '../../../libs/middlewares/mcp-relay';
+import { rewriteGuidance } from '../../mcp/entity.tools';
 import { auditSettingsChange } from '../../configuration_manager/utils/config-audit';
 
 const logger = Logger.getInstance({
@@ -1988,6 +1990,23 @@ export const getRecordContent =
     }
   };
 
+/**
+ * The `text` of a navigate or lookup answer names the in-product agent's tools. For a call /mcp
+ * relays it is rewritten to the /mcp tool that does the same; a REST caller gets it unchanged.
+ */
+const mcpGuidance = (
+  req: AuthenticatedUserRequest,
+  appConfig: AppConfig,
+): ((data: unknown) => unknown) | undefined =>
+  isMcpRelay(req, relayKey(appConfig.scopedJwtSecret))
+    ? (data) => {
+        const { text } = (data ?? {}) as { text?: unknown };
+        return typeof text === 'string'
+          ? { ...(data as object), text: rewriteGuidance(text) }
+          : data;
+      }
+    : undefined;
+
 export const navigateKnowledgeGraph =
   (appConfig: AppConfig) =>
   async (req: AuthenticatedUserRequest, res: Response, next: NextFunction) => {
@@ -2046,6 +2065,7 @@ export const navigateKnowledgeGraph =
         res,
         'Navigating knowledge graph',
         'Navigation result not found',
+        mcpGuidance(req, appConfig),
       );
     } catch (error: any) {
       const handleError = handleBackendError(error, 'navigate knowledge graph');
@@ -2093,6 +2113,7 @@ export const lookupRecord =
         res,
         'Looking up records',
         'Lookup result not found',
+        mcpGuidance(req, appConfig),
       );
     } catch (error: any) {
       const handleError = handleBackendError(error, 'look up records');
