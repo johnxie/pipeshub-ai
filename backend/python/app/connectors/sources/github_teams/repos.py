@@ -213,6 +213,10 @@ class _Walk:
         self.on_skipped = on_skipped  # told of each folder the walk does not enter because the filters drop it
 
 
+class _EmptyRepository(Exception):
+    """The repository has no commit: GitHub names a default branch for it and answers 404 for that branch."""
+
+
 class ReposSync:
     """Handles code repository (file/blob) synchronisation for ``GitHubTeamsConnector``."""
 
@@ -354,6 +358,7 @@ class ReposSync:
         return target
 
     async def _branch_target(self, repo: GhObject, branch: str) -> Target | None:
+        """The branch's head, or None when it cannot be read. Raises ``_EmptyRepository`` for a repository with no commit."""
         c = self.c
         branch_res = await c.runtime.ds_call(c.data_source.get_branch, repo.owner.login, repo.name, branch)
         if not branch_res.success or not branch_res.data:
@@ -368,7 +373,7 @@ class ReposSync:
                 # GitHub names "main" as the default of a repository with no commit, yet
                 # answers 404 for it. There is nothing to sync, and nothing to prune.
                 self.logger.info("Repo %s has no commits; skipping code sync", repo.full_name)
-                return True
+                raise _EmptyRepository
             else:
                 self.logger.error(
                     "Failed to fetch branch %s for %s: %s", branch, repo.full_name, branch_res.error
@@ -404,7 +409,10 @@ class ReposSync:
             if not branch:
                 self.logger.warning("Repo %s has no default branch (empty repo?); skipping code sync", repo.full_name)
                 return True
-            target = await self._branch_target(repo, branch)
+            try:
+                target = await self._branch_target(repo, branch)
+            except _EmptyRepository:
+                return True       # nothing to sync, and nothing to prune
         if target is None:
             return False
         self._targets[repo.id] = target
