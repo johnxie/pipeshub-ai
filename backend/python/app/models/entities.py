@@ -29,6 +29,7 @@ from app.models.blocks import (
     SemanticMetadata,
 )
 from app.models.source_dates import SOURCE_TIMESTAMP_ORIGIN_FIELD, RecordDates
+from app.models.stamps import StampedOnce
 from app.models.work_state import StateCategory, state_category_of
 from app.modules.indexing.record_diagnostics import STORED_RUN_FIELDS
 from app.utils.jinja_templates import one_line
@@ -351,7 +352,7 @@ def parse_source_attributes(raw: object) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-class Record(BaseModel):
+class Record(StampedOnce):
     # Core record properties
     id: str = Field(description="Unique identifier for the record", default_factory=new_time_ordered_id)
     org_id: str = Field(description="Unique identifier for the organization", default="")
@@ -3263,7 +3264,7 @@ def repo_key(name: str | None) -> str | None:
     return None if name is None else name.rsplit("/", 1)[-1].casefold()
 
 
-class RecordGroup(BaseModel):
+class RecordGroup(StampedOnce):
     id: str = Field(description="Unique identifier for the record group", default_factory=lambda: str(uuid4()))
     org_id: str = Field(description="Unique identifier for the organization", default="")
     name: str = Field(description="Name of the record group")
@@ -3503,7 +3504,7 @@ class CodeFileRecord(Record):
         )
 
 
-class Anyone(BaseModel):
+class Anyone(StampedOnce):
     id: str = Field(description="Unique identifier for the anyone", default_factory=lambda: str(uuid4()))
     name: str = Field(description="Name of the anyone")
     created_at: int = Field(default_factory=get_epoch_timestamp_in_ms, description="Epoch timestamp in milliseconds of the anyone creation")
@@ -3512,7 +3513,7 @@ class Anyone(BaseModel):
     source_updated_at: int | None = Field(default=None, description="Epoch timestamp in milliseconds of the anyone update in the source system")
     org_id: str = Field(default="", description="Unique identifier for the organization")
 
-class AnyoneWithLink(BaseModel):
+class AnyoneWithLink(StampedOnce):
     id: str = Field(description="Unique identifier for the anyone with link", default_factory=lambda: str(uuid4()))
     name: str = Field(description="Name of the anyone with link")
     created_at: int = Field(default_factory=get_epoch_timestamp_in_ms, description="Epoch timestamp in milliseconds of the anyone with link creation")
@@ -3521,7 +3522,7 @@ class AnyoneWithLink(BaseModel):
     source_updated_at: int | None = Field(default=None, description="Epoch timestamp in milliseconds of the anyone with link update in the source system")
     org_id: str = Field(default="", description="Unique identifier for the organization")
 
-class AnyoneSameOrg(BaseModel):
+class AnyoneSameOrg(StampedOnce):
     id: str = Field(description="Unique identifier for the anyone same org", default_factory=lambda: str(uuid4()))
     name: str = Field(description="Name of the anyone same org")
     created_at: int = Field(default_factory=get_epoch_timestamp_in_ms, description="Epoch timestamp in milliseconds of the anyone same org creation")
@@ -3530,7 +3531,7 @@ class AnyoneSameOrg(BaseModel):
     source_updated_at: int | None = Field(default=None, description="Epoch timestamp in milliseconds of the anyone same org update in the source system")
     org_id: str = Field(default="", description="Unique identifier for the organization")
 
-class Org(BaseModel):
+class Org(StampedOnce):
     id: str = Field(description="Unique identifier for the organization", default_factory=lambda: str(uuid4()))
     name: str = Field(description="Name of the organization")
     created_at: int = Field(default_factory=get_epoch_timestamp_in_ms, description="Epoch timestamp in milliseconds of the organization creation")
@@ -3597,7 +3598,7 @@ class Org(BaseModel):
             parent_org_id=data.get("parentOrgId"),
         )
 
-class Domain(BaseModel):
+class Domain(StampedOnce):
     id: str = Field(description="Unique identifier for the domain", default_factory=lambda: str(uuid4()))
     name: str = Field(description="Name of the domain")
     created_at: int = Field(default_factory=get_epoch_timestamp_in_ms, description="Epoch timestamp in milliseconds of the domain creation")
@@ -3606,7 +3607,7 @@ class Domain(BaseModel):
     source_updated_at: int | None = Field(default=None, description="Epoch timestamp in milliseconds of the domain update in the source system")
     org_id: str = Field(default="", description="Unique identifier for the organization")
 
-class AnyOneWithLink(BaseModel):
+class AnyOneWithLink(StampedOnce):
     id: str = Field(description="Unique identifier for the anyone with link", default_factory=lambda: str(uuid4()))
     name: str = Field(description="Name of the anyone with link")
     created_at: int = Field(default_factory=get_epoch_timestamp_in_ms, description="Epoch timestamp in milliseconds of the anyone with link creation")
@@ -3689,7 +3690,7 @@ class UserGroup(BaseModel):
         return self.id
 
 
-class Person(BaseModel):
+class Person(StampedOnce):
     """Someone who is not an organization member: an external collaborator,
     or a person a connector names (a document's author) without an account.
 
@@ -3747,7 +3748,7 @@ class Person(BaseModel):
         )
 
 
-class AppUser(BaseModel):
+class AppUser(StampedOnce):
     app_name: Connectors = Field(description="Name of the app")
     connector_id: str = Field(description="Unique identifier for the connector")
     id: str = Field(description="Unique identifier for the user", default_factory=lambda: str(uuid4()))
@@ -3793,7 +3794,7 @@ class AppUser(BaseModel):
             connector_id=data.get("connectorId", ""),
         )
 
-class AppUserGroup(BaseModel):
+class AppUserGroup(StampedOnce):
     id: str = Field(description="Unique identifier for the user group", default_factory=lambda: str(uuid4()))
     app_name: Connectors = Field(description="Name of the app")
     connector_id: str = Field(description="Unique identifier for the connector")
@@ -3840,7 +3841,7 @@ class AppUserGroup(BaseModel):
             source_updated_at=arango_doc.get("sourceLastModifiedTimestamp"),
         )
 
-class AppRole(BaseModel):
+class AppRole(StampedOnce):
     id: str = Field(description="Unique identifier for the role", default_factory=lambda: str(uuid4()))
     app_name: Connectors = Field(description="Name of the app")
     connector_id: str = Field(description="Unique identifier for the connector")
