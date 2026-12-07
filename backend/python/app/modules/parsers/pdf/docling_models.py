@@ -171,12 +171,12 @@ def verify(directory: str | os.PathLike[str], *, hashes: bool = True) -> list[st
     missing or altered licence text or notice. ``[]`` when it is as ``bake`` leaves it."""
     root = Path(directory)
     try:
-        return _verify(root, hashes)
+        return _verify(root, hashes=hashes)
     except OSError as error:  # a directory that cannot be listed or traversed is a finding, not a crash
         return [_unreadable(root.name or str(root), error)]
 
 
-def _verify(root: Path, hashes: bool) -> list[str]:
+def _verify(root: Path, *, hashes: bool) -> list[str]:
     problems: list[str] = []
     if not root.is_dir():
         return [f"{root}: not a directory"]

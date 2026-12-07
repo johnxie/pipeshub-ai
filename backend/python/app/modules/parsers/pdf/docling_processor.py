@@ -149,7 +149,7 @@ def _get_converter() -> "DocumentConverter":
 
 
 def _reset_converter() -> None:
-    global _converter, _converter_choice  # noqa: PLW0603
+    global _converter, _converter_choice
     with _converter_lock:
         _converter, _converter_choice = None, None
 
