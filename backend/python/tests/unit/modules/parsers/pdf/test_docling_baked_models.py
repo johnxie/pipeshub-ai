@@ -10,12 +10,16 @@ import logging
 import threading
 import types
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
 
 import pytest
 
 from app.modules.parsers.pdf import docling_models as dm
 from app.modules.parsers.pdf import docling_processor as dp
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from typing import Any
 
 PINS = dm.DOCLING_PDF_MODELS
 
@@ -112,10 +116,10 @@ def test_baked_path_disabled_flag_returns_none(fake_dir: Path, monkeypatch: pyte
 # -- U2 -----------------------------------------------------------------------------------------------------------
 
 class _Converter:
-    def __init__(self, artifacts: str | None, probe: Any) -> None:
+    def __init__(self, artifacts: str | None, probe: Callable[[_Converter], None]) -> None:
         self.artifacts, self.probe = artifacts, probe
 
-    def initialize_pipeline(self, fmt: Any) -> None:
+    def initialize_pipeline(self, fmt: object) -> None:
         self.probe(self)
 
 
@@ -145,7 +149,7 @@ def test_converter_uses_baked_dir(fake_dir: Path, monkeypatch: pytest.MonkeyPatc
     seen: dict[str, Any] = {}
 
     class Options:
-        def __init__(self, **kwargs: Any) -> None:
+        def __init__(self, **kwargs: object) -> None:
             seen.update(kwargs)
 
     import docling.datamodel.pipeline_options as po
@@ -166,7 +170,7 @@ def test_converter_uses_baked_dir(fake_dir: Path, monkeypatch: pytest.MonkeyPatc
         dp._get_converter.cache_clear()
 
 
-def test_pdf_converter_logs_the_source_once(converters: Any, caplog: pytest.LogCaptureFixture) -> None:
+def test_pdf_converter_logs_the_source_once(converters: types.SimpleNamespace, caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.INFO)
     first = dp._pdf_converter()
     assert dp._pdf_converter() is first
@@ -177,7 +181,7 @@ def test_pdf_converter_logs_the_source_once(converters: Any, caplog: pytest.LogC
 
 @pytest.mark.parametrize("setting,reason", [("off", "off"), ("/nowhere", "incomplete")])
 def test_pdf_converter_hub_source_has_a_reason_and_no_probe(
-    converters: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, setting: str, reason: str
+    converters: types.SimpleNamespace, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, setting: str, reason: str
 ) -> None:
     monkeypatch.setenv(dm.MODELS_DIR_ENV, setting)
     caplog.set_level(logging.INFO)
@@ -186,7 +190,7 @@ def test_pdf_converter_hub_source_has_a_reason_and_no_probe(
     assert converters.probes == 0
 
 
-def test_pdf_converter_operator_source(converters: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+def test_pdf_converter_operator_source(converters: types.SimpleNamespace, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     monkeypatch.setenv("DOCLING_ARTIFACTS_PATH", "/models")
     caplog.set_level(logging.INFO)
     dp._pdf_converter()
@@ -194,7 +198,7 @@ def test_pdf_converter_operator_source(converters: Any, monkeypatch: pytest.Monk
     assert converters.probes == 0
 
 
-def test_init_failure_falls_back_to_hub_loudly(converters: Any, caplog: pytest.LogCaptureFixture) -> None:
+def test_init_failure_falls_back_to_hub_loudly(converters: types.SimpleNamespace, caplog: pytest.LogCaptureFixture) -> None:
     converters.fail = ValueError("layout config mismatch")
     caplog.set_level(logging.INFO)
     conv = dp._pdf_converter()
@@ -206,7 +210,7 @@ def test_init_failure_falls_back_to_hub_loudly(converters: Any, caplog: pytest.L
     assert dp._pdf_converter() is conv and converters.probes == 1, "the second call does not probe again"
 
 
-def test_concurrent_failing_probe_runs_once(converters: Any, caplog: pytest.LogCaptureFixture) -> None:
+def test_concurrent_failing_probe_runs_once(converters: types.SimpleNamespace, caplog: pytest.LogCaptureFixture) -> None:
     converters.fail = ValueError("rejected")
     caplog.set_level(logging.INFO)
     results: list[Any] = []
@@ -223,7 +227,7 @@ def test_concurrent_failing_probe_runs_once(converters: Any, caplog: pytest.LogC
     assert {id(r) for r in results} == {id(converters.built[1])}
 
 
-def test_memory_error_from_probe_propagates(converters: Any) -> None:
+def test_memory_error_from_probe_propagates(converters: types.SimpleNamespace) -> None:
     converters.fail = MemoryError()
     with pytest.raises(MemoryError):
         dp._pdf_converter()
@@ -234,7 +238,7 @@ def test_memory_error_from_probe_propagates(converters: Any) -> None:
     assert dp._baked_disabled is False
 
 
-def test_converter_for_picks_by_head_or_name(converters: Any) -> None:
+def test_converter_for_picks_by_head_or_name(converters: types.SimpleNamespace) -> None:
     pdf = dp._converter_for("x.bin", b"%PDF-1.7")
     assert converters.probes == 1
     assert dp._converter_for("A.PDF", b"") is pdf
@@ -242,7 +246,7 @@ def test_converter_for_picks_by_head_or_name(converters: Any) -> None:
     assert converters.probes == 1
 
 
-def test_docx_in_worker_does_not_probe(converters: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_docx_in_worker_does_not_probe(converters: types.SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
     class Result:
         status = types.SimpleNamespace(value="success")
         input = types.SimpleNamespace(_backend=types.SimpleNamespace(unload=lambda: None))
@@ -255,7 +259,7 @@ def test_docx_in_worker_does_not_probe(converters: Any, monkeypatch: pytest.Monk
     assert converters.probes == 1
 
 
-def test_chat_docx_does_not_load_pdf_models(converters: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_chat_docx_does_not_load_pdf_models(converters: types.SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
     import inspect
 
     from app.modules.parsers import chat_docling
@@ -308,7 +312,7 @@ def test_bake_downloads_pins_and_fixes_metadata(fake_dir: Path, tmp_path_factory
     licences = fake_dir / "LICENSES"
     calls: list[dict[str, Any]] = []
 
-    def snapshot_download(**kwargs: Any) -> str:
+    def snapshot_download(**kwargs: object) -> str:
         calls.append(kwargs)
         pin = next(p for p in dm.DOCLING_PDF_MODELS if p.repo_id == kwargs["repo_id"])
         for name in pin.files:
@@ -387,7 +391,7 @@ def test_tableformer_download_matches_upstream_ref(monkeypatch: pytest.MonkeyPat
 
     captured: dict[str, Any] = {}
 
-    def fake(**kwargs: Any) -> Path:
+    def fake(**kwargs: object) -> Path:
         captured.update(kwargs)
         return Path("/nowhere")
 
@@ -452,7 +456,7 @@ def test_non_default_dir_is_hashed_once(fake_dir: Path, tmp_path_factory: pytest
 
 
 def test_default_dir_is_never_hashed(fake_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def boom(*a: Any, **k: Any) -> list[str]:
+    def boom(*a: object, **k: object) -> list[str]:
         raise AssertionError("hashed")
 
     monkeypatch.setattr(dm, "verify", boom)
@@ -502,7 +506,7 @@ def test_a_rebuild_inside_the_cache_clear_window_never_reads_the_rejected_dir(
     ids=["cpu_allocator", "out_of_memory"],
 )
 def test_a_torch_allocation_failure_in_the_probe_is_raised_not_latched(
-    converters: Any, caplog: pytest.LogCaptureFixture, failure: RuntimeError
+    converters: types.SimpleNamespace, caplog: pytest.LogCaptureFixture, failure: RuntimeError
 ) -> None:
     converters.fail = failure
     caplog.set_level(logging.INFO)

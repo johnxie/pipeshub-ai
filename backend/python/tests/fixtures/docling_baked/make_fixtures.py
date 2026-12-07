@@ -23,8 +23,7 @@ def build(path: Path, pages: int, seed: int, *, tables: int = 1, rotate: int = 0
     elements: list = []
     for page in range(pages):
         elements.append(Paragraph(f"Section {page + 1}: synthetic report seed {seed}", styles["Heading1"]))
-        for _ in range(4):
-            elements.append(Paragraph(" ".join(rng.choice(WORDS) for _ in range(90)), styles["BodyText"]))
+        elements.extend(Paragraph(" ".join(rng.choice(WORDS) for _ in range(90)), styles["BodyText"]) for _ in range(4))
         for _ in range(tables):
             elements.append(Spacer(1, 8))
             rows = [["id", "name", "qty", "price"]]
@@ -33,7 +32,7 @@ def build(path: Path, pages: int, seed: int, *, tables: int = 1, rotate: int = 0
         if page < pages - 1:
             elements.append(PageBreak())
 
-    def rotate_page(canvas, _doc) -> None:  # noqa: ANN001
+    def rotate_page(canvas, _doc) -> None:
         canvas.setPageRotation(rotate)
 
     SimpleDocTemplate(str(path), pagesize=A4, invariant=1).build(

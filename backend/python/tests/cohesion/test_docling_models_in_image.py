@@ -3,13 +3,17 @@ files the build context must keep. A Dockerfile that drops any of them ships an 
 about 530 MB, or fails with no route out."""
 from __future__ import annotations
 
+import os
 import re
 import subprocess
-import os
+from typing import TYPE_CHECKING
 
 import pytest
 
 from tests.cohesion.support import REPO_ROOT
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 DOCKERFILES = sorted(p for p in REPO_ROOT.glob("Dockerfile*") if re.search(r"^FROM .* AS runtime\s*$", p.read_text(), re.M))
 DEFAULT_DIR = "/opt/pipeshub/docling-models"
@@ -214,3 +218,15 @@ def test_the_container_state_helper_is_a_shell_file() -> None:
     assert helper.startswith("#!/usr/bin/env bash")
     script = (REPO_ROOT / "deployment" / "docker-compose" / "tests" / "docling_offline_first_parse.sh").read_text()
     assert " && log " not in script and "|| { log" not in script
+
+
+def test_the_fixture_pdfs_are_binary_for_git_so_a_diff_of_them_decodes() -> None:
+    """The fixtures hold no NUL byte near their start, so without the attribute git diffs them as text and the edition
+    guard fails decoding the diff."""
+    fixtures = sorted((REPO_ROOT / "backend" / "python" / "tests" / "fixtures" / "docling_baked").glob("*.pdf"))
+    assert len(fixtures) >= 5
+    done = subprocess.run(
+        ["git", "check-attr", "binary", "--", *(str(p.relative_to(REPO_ROOT)) for p in fixtures)],
+        cwd=REPO_ROOT, capture_output=True, text=True, check=True,
+    )
+    assert [line.rsplit(": ", 1)[1] for line in done.stdout.splitlines()] == ["set"] * len(fixtures), done.stdout
