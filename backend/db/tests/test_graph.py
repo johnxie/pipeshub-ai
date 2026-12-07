@@ -1629,7 +1629,8 @@ def test_the_address_and_site_lookups_read_their_keys_where_the_plain_statements
 # ---- indexes built and dropped outside the upgrade's transaction (db.migrate's online step) ------------------------------------------------
 ONLINE = ("nodes_record_ticket_url", "nodes_record_pending_vrid", "nodes_record_weburl", "nodes_record_ticket_site", "nodes_block_record_seek",
           "nodes_block_name_seek", "nodes_codefile_path_seek", "nodes_record_refresh_intent", "nodes_record_name_trgm")
-ONLINE_EDGES = ("edges_external_by_holder", "edges_external_by_app", "edges_app_by_holder", "edges_by_record_group")      # graph_0026, graph_0032 and graph_0033, on graph.edges, which holds no rows here
+ONLINE_EDGES = ("edges_external_by_holder", "edges_external_by_app", "edges_app_by_grantee", "edges_by_record_group")      # graph_0026, graph_0033 and graph_0034, on graph.edges, which holds no rows here
+RETIRED_EDGES = ("edges_app_by_holder",)      # graph_0032 builds it, graph_0033 retires it
 RETIRED = ("nodes_block_record", "nodes_block_name")
 _DDL = re.compile(r"^(CREATE (UNIQUE )?INDEX|DROP INDEX|ALTER INDEX|REINDEX)\b", re.I)
 
@@ -1703,11 +1704,12 @@ def test_an_upgrade_builds_its_indexes_online_and_its_transaction_builds_and_dro
     for index in ONLINE_EDGES:
         assert any(re.match(rf"CREATE INDEX (IF NOT EXISTS )?\w*{index} ON ", s) for s in online), index      # empty leaves: built plainly, still online
         assert f"index graph.{index}: built in" in out
-    for index in RETIRED:
+    for index in (*RETIRED, *RETIRED_EDGES):
         assert f"DROP INDEX IF EXISTS graph.{index}" in online
     with connect(cluster, name) as c:
         assert all(_whole_and_valid(c, i) for i in ONLINE)
         assert all(_whole_and_valid(c, i, "graph.edges") for i in ONLINE_EDGES)
+        assert not any(_exists(c, i) for i in RETIRED_EDGES)
         assert not any(_exists(c, i) for i in RETIRED) and _whole_and_valid(c, "nodes_codefile_path")
         assert c.execute("SELECT epoch, min_code_epoch FROM kernel.schema_epoch WHERE branch = 'graph'").fetchone() == BUILT_HEADS["graph"]
 
@@ -2200,13 +2202,13 @@ def test_the_query_service_cannot_call_the_build_counters_vetted_read(rdb):
             c.execute(GEN_CALL)
 
 
-def test_downgrading_graph_0033_gives_back_the_vetted_opt_in_of_the_edges(rdb):
+def test_downgrading_graph_0034_gives_back_the_vetted_opt_in_of_the_edges(rdb):
     """The upgrade opts graph.edges into vetted reads (a policy on every partition and a SELECT for the vetted role); the downgrade undoes
-    both, so the database is as graph_0032 left it and migrates again."""
+    both, so the database is as graph_0033 left it and migrates again."""
     from .conftest import run_migrate
     from .test_integration import MIGRATE
     cluster, name = rdb
-    r = run_migrate(cluster.url(name, MIGRATE), "downgrade", "graph_0032", PG_MIGRATE_ALLOW_DOWNGRADE="1")
+    r = run_migrate(cluster.url(name, MIGRATE), "downgrade", "graph_0033", PG_MIGRATE_ALLOW_DOWNGRADE="1")
     assert r.returncode == 0, r.stdout + r.stderr
     with connect(cluster, name) as c:
         assert c.execute("SELECT count(*) FROM pg_policy p JOIN pg_class k ON k.oid = p.polrelid JOIN pg_namespace n ON n.oid = k.relnamespace "
