@@ -135,6 +135,9 @@ def _get_process_pool() -> ProcessPoolExecutor:
 # converter another thread was building when the models were rejected cannot be stored over the rebuilt one.
 _converter_lock = threading.RLock()
 _converter: "DocumentConverter | None" = None
+# What ``_baked_choice`` said when ``_converter`` was built: the source the converter really reads, which the first-PDF
+# log line reports (the files may have changed since).
+_converter_choice: tuple[str | None, str, str | None] | None = None
 
 
 def _get_converter() -> "DocumentConverter":
@@ -146,15 +149,16 @@ def _get_converter() -> "DocumentConverter":
 
 
 def _reset_converter() -> None:
-    global _converter  # noqa: PLW0603
+    global _converter, _converter_choice  # noqa: PLW0603
     with _converter_lock:
-        _converter = None
+        _converter, _converter_choice = None, None
 
 
 _get_converter.cache_clear = _reset_converter  # type: ignore[attr-defined]  # the name callers and tests know it by
 
 
 def _build_converter() -> "DocumentConverter":
+    global _converter_choice  # noqa: PLW0603
     from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
     from docling.datamodel.base_models import InputFormat
     from docling.datamodel.pipeline_options import (
@@ -173,12 +177,14 @@ def _build_converter() -> "DocumentConverter":
     # to cap how many pages the threaded pipeline keeps in flight, trading throughput
     # for a lower CPU and RAM ceiling on low-resource deployments.
     table_mode = _get_table_mode(TableFormerMode)
+    choice = _baked_choice(table_mode.value)
+    _converter_choice = choice
     pipeline_options = ThreadedPdfPipelineOptions(
         do_ocr=False,
         table_structure_options=TableStructureOptions(
             mode=table_mode,
         ),
-        artifacts_path=_baked_artifacts_path(table_mode.value),
+        artifacts_path=choice[0],
         generate_picture_images=True,
         layout_batch_size=1,
         table_batch_size=1,
@@ -215,7 +221,7 @@ def _table_mode_name() -> str:
 def _baked_choice(mode: str) -> tuple[str | None, str, str | None]:
     """``(directory, source, reason)``: where Docling reads its PDF models for table *mode*. ``directory`` is the
     ``artifacts_path`` to pass (``None`` leaves Docling to the Hub, or to ``DOCLING_ARTIFACTS_PATH``)."""
-    if (os.environ.get("DOCLING_ARTIFACTS_PATH") or "").strip():
+    if docling_models.operator_artifacts_path():
         return None, "operator", None
     if _baked_disabled:
         return None, "hub", "rejected"
@@ -272,7 +278,7 @@ def _pdf_converter() -> "DocumentConverter":
         if _pdf_probe_done:
             return _get_converter()
         converter = _get_converter()
-        directory, source, reason = _baked_choice(_table_mode_name())
+        directory, source, reason = _converter_choice or _baked_choice(_table_mode_name())
         failure: Exception | None = None
         if directory is not None:
             from docling.datamodel.base_models import InputFormat
@@ -304,13 +310,20 @@ def _pdf_converter() -> "DocumentConverter":
         return converter
 
 
+_ZIP_MAGIC = (b"PK\x03\x04", b"PK\x05\x06")
+
+
 def _converter_for(doc_name: str, head: bytes, override: "DocumentConverter | None" = None) -> "DocumentConverter":
     """The converter for a document: a PDF (by its first bytes or its name) goes through ``_pdf_converter``, any other
     format gets the shared converter without touching the PDF models."""
     if override is not None:
         return override
     require_off_loop()
-    if head[:5] == b"%PDF-" or str(doc_name).lower().endswith(".pdf"):
+    if head[:5] == b"%PDF-":
+        return _pdf_converter()
+    if head[:4] in _ZIP_MAGIC:  # Docling reads the bytes before the name: a ZIP-based document is not a PDF whatever it is called
+        return _get_converter()
+    if str(doc_name).lower().endswith(".pdf"):
         return _pdf_converter()
     return _get_converter()
 

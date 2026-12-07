@@ -53,6 +53,7 @@ def fake_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.delenv(dm.MODELS_DIR_ENV, raising=False)
     monkeypatch.setattr(dp, "_baked_disabled", False)
     monkeypatch.setattr(dp, "_baked_verified", {})
+    monkeypatch.setattr(dp, "_converter_choice", None, raising=False)
     return tmp_path
 
 
@@ -683,22 +684,110 @@ def _gated_docling(monkeypatch: pytest.MonkeyPatch, release: threading.Event, st
 def test_a_converter_built_while_the_models_are_rejected_cannot_replace_the_rebuilt_one(
     fake_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A DOCX parse that read the image's directory before it was rejected finishes after the rebuild: its converter
-    must not be stored over the Hub one, or every later PDF would read the rejected directory again."""
-    release, started = threading.Event(), threading.Event()
+    """A DOCX parse that read the image's directory before it was rejected finishes after the PDF thread rejected the
+    models: its converter must not be stored over the Hub one, or every later PDF would read the rejected directory
+    again. Events order the threads; the one bounded wait is how long the PDF thread gets to finish while the DOCX
+    build is still held (a correct lock keeps it from finishing, a missing one lets it)."""
+    release, started, pdf_done = threading.Event(), threading.Event(), threading.Event()
     _gated_docling(monkeypatch, release, started)
     monkeypatch.setattr(dp, "_converter", None)
     monkeypatch.setattr(dp, "_pdf_probe_done", False)
     monkeypatch.setattr(dp, "require_off_loop", lambda: None)
+
+    def pdf() -> None:
+        dp._converter_for("a.pdf", b"%PDF-")
+        pdf_done.set()
+
     docx = threading.Thread(target=lambda: dp._converter_for("a.docx", b"PK\x03\x04"))
-    docx.start()
-    assert started.wait(10), "the first build did not start"
-    pdf = threading.Thread(target=lambda: dp._converter_for("a.pdf", b"%PDF-"))
-    pdf.start()
-    threading.Timer(0.5, release.set).start()  # the slow build ends while the PDF thread has rejected or waits
-    docx.join(20)
-    pdf.join(20)
-    assert not docx.is_alive() and not pdf.is_alive()
+    pdf_thread = threading.Thread(target=pdf)
+    try:
+        docx.start()
+        assert started.wait(10), "the first build did not start"
+        pdf_thread.start()
+        pdf_done.wait(1.0)  # without the lock the PDF thread finishes here, before the held build is released
+    finally:
+        release.set()
+        docx.join(20)
+        pdf_thread.join(20)
+    assert not docx.is_alive() and not pdf_thread.is_alive()
     assert dp._baked_disabled is True
     assert dp._converter_for("b.pdf", b"%PDF-").artifacts is None, "a later PDF reads the rejected directory"
     assert dp._get_converter().artifacts is None
+
+
+def test_licences_the_service_user_cannot_reach_are_a_finding_not_an_exception(
+    fake_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = Path.is_file
+
+    def is_file(self: Path) -> bool:
+        if "LICENSES" in self.parts:
+            raise PermissionError(errno.EACCES, "denied")
+        return real(self)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+    problems = dm.verify(fake_dir)
+    assert problems and all("unreadable (PermissionError)" in p for p in problems), problems
+
+
+def test_bake_passes_no_token_at_all_when_the_secret_is_absent(
+    fake_dir: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import huggingface_hub
+
+    seen: list[object] = []
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda **k: seen.append(k["token"]))
+    monkeypatch.setattr(dm, "TOKEN_FILE", str(fake_dir / "absent"))
+    monkeypatch.setenv("HF_TOKEN", "from-the-environment")
+    with pytest.raises(RuntimeError):  # nothing was written, so the check after the download fails
+        dm.bake(tmp_path_factory.mktemp("out"), fake_dir / "LICENSES")
+    assert seen and all(token is False for token in seen), seen
+
+
+def test_the_cache_fill_refuses_when_docling_would_read_an_operator_directory(
+    fake_dir: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv(dm.MODELS_DIR_ENV, "off")
+    monkeypatch.setenv("docling_artifacts_path", "/models")  # Docling's settings read the name without case
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.setattr(dm, "fetch", lambda: (_ for _ in ()).throw(AssertionError("fetched")))
+    assert dm.main([]) == 1
+    assert "DOCLING_ARTIFACTS_PATH is set" in capsys.readouterr().err
+
+
+def test_a_lower_case_operator_setting_wins_over_the_image(fake_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("docling_artifacts_path", "/models")
+    assert dp._baked_choice("accurate") == (None, "operator", None)
+    monkeypatch.setenv("docling_artifacts_path", "  ")
+    assert dp._baked_choice("accurate")[1] == "image"
+
+
+def test_a_zip_document_named_pdf_does_not_probe_the_pdf_models(converters: types.SimpleNamespace) -> None:
+    dp._converter_for("scan.pdf", b"PK\x03\x04")
+    assert converters.probes == 0
+    dp._converter_for("a.pdf", b"")  # the bytes name no format: the suffix decides
+    assert converters.probes == 1
+
+
+def test_the_first_pdf_logs_the_source_the_converter_was_built_with(
+    fake_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The directory goes incomplete after the converter was built from it: the converter still reads it, so the probe
+    runs and the line says ``image`` (not the ``hub reason=incomplete`` a fresh look would give)."""
+    release, started = threading.Event(), threading.Event()
+    release.set()
+    _gated_docling(monkeypatch, release, started)
+    monkeypatch.setattr(dp, "_converter", None)
+    monkeypatch.setattr(dp, "_pdf_probe_done", False)
+    monkeypatch.setattr(dp, "require_off_loop", lambda: None)
+    caplog.set_level(logging.INFO)
+    built = dp._get_converter()
+    assert built.artifacts == str(fake_dir)
+    (fake_dir / PINS[0].folder / "config.json").unlink()
+    probed: list[object] = []
+    monkeypatch.setattr(_Converter, "initialize_pipeline", lambda self, fmt: probed.append(self.artifacts))
+    assert dp._pdf_converter() is built
+    assert probed == [str(fake_dir)], "the converter that reads the directory was not probed"
+    assert [r.getMessage() for r in caplog.records if r.getMessage().startswith("docling.models.source")] == [
+        "docling.models.source source=image"
+    ]

@@ -250,3 +250,18 @@ def test_the_docs_separate_checking_a_directory_from_filling_the_cache() -> None
     fill = guide[guide.index("run --rm --no-deps -w /app/python"):]
     fill = fill[: fill.index("docling_models") + len("docling_models")]
     assert "-e PIPESHUB_DOCLING_MODELS_DIR=off" in fill, fill
+
+
+def test_the_air_gap_guide_shows_how_to_pass_the_setting_to_the_service_and_what_a_rejected_directory_needs() -> None:
+    guide = (REPO_ROOT / "docs" / "agent-harness-v2" / "guides" / "air-gapped-install.md").read_text()
+    flat = " ".join(guide.split())
+    assert "docker-compose.override.yml" in guide and "- PIPESHUB_DOCLING_MODELS_DIR=off" in guide
+    assert "fails `verify DIR`" in flat and "reason=verify_failed" in flat
+    assert "stops with an error when `DOCLING_ARTIFACTS_PATH` is set" in flat
+
+
+def test_the_hub_fallback_case_needs_an_http_error_and_the_differential_checks_both_revisions() -> None:
+    script = (REPO_ROOT / "deployment" / "docker-compose" / "tests" / "docling_offline_first_parse.sh").read_text()
+    assert '[[ "$code" =~ ^[45][0-9][0-9]$ ]]' in script  # an empty answer (the service died) is not a pass
+    assert 'could not read the image\'s pin' in script and "could not read the Hub's heron main" in script
+    assert "the fill cached heron revision" in script  # the cache holds the image's pin, or the legs differ in weights

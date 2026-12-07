@@ -116,6 +116,15 @@ LICENCE_TEXTS: dict[str, str] = {
 NOTICE = "NOTICE"
 
 
+def operator_artifacts_path() -> str:
+    """Docling's own ``DOCLING_ARTIFACTS_PATH``, read as Docling's settings loader does (the name is case-insensitive);
+    empty when unset or blank."""
+    for key, value in os.environ.items():
+        if key.upper() == "DOCLING_ARTIFACTS_PATH" and value.strip():
+            return value.strip()
+    return ""
+
+
 def models_dir_setting() -> str:
     """``PIPESHUB_DOCLING_MODELS_DIR`` with an empty value read as unset."""
     return (os.environ.get(MODELS_DIR_ENV) or "").strip()
@@ -161,6 +170,13 @@ def verify(directory: str | os.PathLike[str], *, hashes: bool = True) -> list[st
     """What is wrong with *directory* against the pins: a missing file, a wrong size or sha256, an extra file, a
     missing or altered licence text or notice. ``[]`` when it is as ``bake`` leaves it."""
     root = Path(directory)
+    try:
+        return _verify(root, hashes)
+    except OSError as error:  # a directory that cannot be listed or traversed is a finding, not a crash
+        return [_unreadable(root.name or str(root), error)]
+
+
+def _verify(root: Path, hashes: bool) -> list[str]:
     problems: list[str] = []
     if not root.is_dir():
         return [f"{root}: not a directory"]
@@ -245,7 +261,7 @@ def _download(model: ModelPin, target: Path, token: str | None) -> None:
                 revision=model.revision,
                 local_dir=str(target),
                 allow_patterns=patterns,
-                token=token,
+                token=token if token else False,  # no token: none at all, not one from the environment or a login
             )
             return
         except Exception:
@@ -326,6 +342,12 @@ def _fill() -> int:
         for model in DOCLING_PDF_MODELS:
             print(f"{model.repo_id} (in the image)")  # noqa: T201 - CLI output
         return 0
+    if operator_artifacts_path():
+        print(  # noqa: T201 - CLI
+            "DOCLING_ARTIFACTS_PATH is set, so Docling reads that directory and downloads nothing: unset it to fill the cache",
+            file=sys.stderr,
+        )
+        return 1
     if os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes", "on"):
         print("HF_HUB_OFFLINE is on: run this where the models can be downloaded", file=sys.stderr)  # noqa: T201 - CLI
         return 1

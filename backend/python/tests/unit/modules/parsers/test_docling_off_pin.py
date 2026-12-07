@@ -54,7 +54,7 @@ BAKED_MODELS_ADDED = {
     "_baked_choice", "_baked_artifacts_path", "_pdf_converter", "_converter_for", "_source_identity",
     "_ALLOCATION_FAILURE_TEXT", "_is_out_of_memory", "_BYTES_ATTRIBUTE",
     # the shared converter under one lock (built and dropped under it), so a build in flight cannot outlive a rejection
-    "_converter_lock", "_converter", "_reset_converter", "_build_converter",
+    "_converter_lock", "_converter", "_converter_choice", "_reset_converter", "_build_converter", "_ZIP_MAGIC",
     "_get_converter",  # the ``_get_converter.cache_clear`` assignment (the function itself is re-pinned below)
 }
 # ``DoclingProcessor`` above admits only these new methods: another one needs its own look at the off path.

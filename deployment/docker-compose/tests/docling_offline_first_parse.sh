@@ -128,7 +128,9 @@ case_fallback_and_operator() {
   local code; code="$(service_parse -e PIPESHUB_DOCLING_MODELS_DIR=off | tail -1)"
   docker logs "$P-svc" >"$WORK/svc-off.log" 2>&1
   grep -q 'docling-project/docling-layout-heron' "$WORK/hub.log" || fail "fallback: the stub saw no heron request (it records nothing, or the Hub was not asked)"
-  [[ "$code" != 200 ]] || fail "fallback: /parse-pdf succeeded against a stub that has no models"
+  # An error answer, from a service that is still up: an empty code (the service died before it replied) is not a pass.
+  [[ "$code" =~ ^[45][0-9][0-9]$ ]] || fail "fallback: /parse-pdf answered '$code', expected an HTTP error from a stub that has no models"
+  if why="$(container_failure "$P-svc")"; then fail "fallback: $why"; fi
   grep -q 'docling.models.source source=hub reason=off' "$WORK/svc-off.log" || fail "fallback: no 'source=hub reason=off' line"
   stop_stub
   start_stub || { fail "operator: could not start the stub"; stop_stub; return; }
@@ -150,12 +152,19 @@ print(json.load(urllib.request.urlopen("https://huggingface.co/api/models/doclin
 PY
 )"
   pin="$(docker run --rm --name "$P-pin" --memory 256m --entrypoint python "$IMAGE" -c 'import sys;sys.path.insert(0,"/app/python");from app.modules.parsers.pdf import docling_models as d;print(d.DOCLING_PDF_MODELS[0].revision)')"
-  if [[ -n "$main" && "$main" != "$pin" ]]; then
+  local sha='^[0-9a-f]{40}$'
+  [[ "$pin" =~ $sha ]] || { fail "differential: could not read the image's pin ('$pin')"; return; }
+  [[ "$main" =~ $sha ]] || { fail "differential: could not read the Hub's heron main ('$main')"; return; }
+  if [[ "$main" != "$pin" ]]; then
     log "SKIP same_job_differential: heron main ($main) moved from the pin ($pin); re-pin"; echo "::warning::heron main moved, re-pin" ; return
   fi
   docker volume create "$P-hf" >/dev/null
   docker run --rm --name "$P-fill" --memory "$MEM" --user 0:0 -e PIPESHUB_DOCLING_MODELS_DIR=off -v "$P-hf:/root/.cache/huggingface" -w /app/python "$IMAGE" \
     python -m app.modules.parsers.pdf.docling_models >"$WORK/fill.out" 2>"$WORK/fill.err" || { fail "differential: the online fill failed: $(tail -3 "$WORK/fill.err" | tr '\n' ' ')"; return; }
+  local cached
+  cached="$(docker run --rm --name "$P-pin" --memory 256m --user 0:0 --entrypoint python -v "$P-hf:/root/.cache/huggingface" "$IMAGE" -c \
+    'print(open("/root/.cache/huggingface/hub/models--docling-project--docling-layout-heron/refs/main").read().strip())' 2>/dev/null)"
+  [[ "$cached" = "$pin" ]] || { fail "differential: the fill cached heron revision '$cached', not the image's pin '$pin'"; return; }
   for mode in accurate fast; do
     files=(); for f in "${pdfs[@]}"; do files+=("/fixtures/$f.pdf"); done
     [[ $mode = fast ]] && files=(/fixtures/one_page_table.pdf /fixtures/two_tables.pdf)

@@ -193,6 +193,28 @@ installer says so and engine runs are refused.
     python -m app.modules.parsers.pdf.docling_models
   ```
 
+  The fill stops with an error when `DOCLING_ARTIFACTS_PATH` is set in that container (Docling would read that
+  directory and download nothing), so run it without that variable. The offline host then runs without it too, or
+  sets the same variable and mounts that directory.
+
+  The Compose files do not forward `PIPESHUB_DOCLING_MODELS_DIR` or `DOCLING_ARTIFACTS_PATH` from `.env`: the `-e`
+  above applies to the fill container only. Pass the setting to the running service with an override file, with the
+  directory mounted when you name one:
+
+  ```yaml
+  # docker-compose.override.yml
+  services:
+    pipeshub-ai:
+      environment:
+        - PIPESHUB_DOCLING_MODELS_DIR=off          # or the mounted directory, e.g. /models/docling
+      # volumes:
+      #   - ./docling-models:/models/docling:ro
+  ```
+
+  A named directory that fails `verify DIR` (run it on the connected host first) is not used: the parser falls back
+  to the Hugging Face cache (log line `docling.models.source source=hub reason=verify_failed`), and offline that
+  works only when the cache was filled as above.
+
   Then move the `pipeshub_hf_cache` volume to the air-gapped host (for example `tar` it out of a container that
   mounts it) before the first start, and keep `HF_HUB_OFFLINE=1`. The cache holds what was current when you filled
   it, and stays so offline.
