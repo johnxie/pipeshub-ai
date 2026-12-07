@@ -749,6 +749,57 @@ WHOLE_DOCUMENT_HINT = (
 )
 
 
+# Opens a whole-record read the server placed in the first call: the model has it and need not fetch it again.
+WHOLE_READ_NOTE = "[This document was read for this request, from its start or by what the request asks for:]"
+# A request about more than one document: no single record is read for it.
+_COMPARISON_RE = re.compile(r"\b(?:compar(?:e[sd]?|ing|ison)|versus|vs\.?|differ(?:s|ence|ences|ent)?|both)\b", re.IGNORECASE)
+
+
+def _whole_read_target(context: AgentContext, request: str, passages: list[ShownPassage]) -> str | None:
+    """The one record a whole-document request is about: the record of the first passage shown, when it holds more
+    than half of the passages and the request compares nothing. Refs resolve through this turn's evidence
+    (`record_ids_for_refs`). None: no single clear target, and the model keeps the fetch tool."""
+    from app.agents.agent_loop.private_turn import record_ids_for_refs
+
+    if _COMPARISON_RE.search(request):
+        return None
+    # A ref that does not resolve (refused, or returned as it is off a fixed-tool profile) names no record.
+    records = [
+        ids[0] if ids and ids[0] != p.ref else None
+        for p, ids in ((p, record_ids_for_refs(context, [p.ref])[0]) for p in passages)
+    ]
+    top = records[0] if records else None
+    return top if top is not None and 2 * records.count(top) > len(records) else None
+
+
+async def read_whole_target(context: AgentContext, goal: Goal, *, log: logging.Logger) -> None:
+    """Reads the record `_apply_private_prefetch` chose for a whole-document request into the person's message, so
+    the first model call has it and no tool round-trip is needed: the same read as the model's ``mode="full"``
+    fetch (the asker's access checked again, in order or ranked, within the turn's room, the "record continues"
+    line when cut). A read that returns nothing leaves the model the fetch tool, with the hint."""
+    from app.agents.actions.knowledge_graph.ops.fetch import (
+        NO_ROOM_NOTE,
+        execute_fetch_record,
+    )
+    from app.agents.agent_loop.private_turn import WHOLE_READ_TARGET_STATE_KEY
+
+    state = context.tool_state
+    record_id = state.pop(WHOLE_READ_TARGET_STATE_KEY, None)
+    if not record_id:
+        return
+    output, mapper = await execute_fetch_record(
+        context=context, virtual_records=state.setdefault("virtual_record_id_to_result", {}),
+        citation_ref_mapper=state.get("citation_ref_mapper"), record_ids=[record_id],
+        reason="Reading the document the request is about", whole_record=True,
+    )
+    if mapper is not None:
+        state["citation_ref_mapper"] = mapper
+    read = output.data if output.success and isinstance(output.data, str) and output.data != NO_ROOM_NOTE else None
+    part = f"{WHOLE_READ_NOTE}\n{read.strip()}" if read else WHOLE_DOCUMENT_HINT
+    goal.attachment_text = f"{goal.attachment_text}\n\n{part}" if goal.attachment_text else part
+    log.debug("prefetch.private whole_read=%s", bool(read))
+
+
 def _shows_part(context: AgentContext, passages: list[ShownPassage], mapper: CitationRefMapper) -> bool:
     """Whether the passages shown leave out blocks of a record they come from (`analyze_coverage`); a record whose
     blocks are not known counts as whole, so no note is added on a guess."""
@@ -770,6 +821,7 @@ def _apply_private_prefetch(
         PARTIAL_EVIDENCE_STATE_KEY,
         PLACED_TOKENS_STATE_KEY,
         SHOWN_STATE_KEY,
+        WHOLE_READ_TARGET_STATE_KEY,
         evidence_share,
         fixed_tool_turn,
     )
@@ -810,8 +862,13 @@ def _apply_private_prefetch(
     fixed_tools = fixed_tool_turn(context)
     if fixed_tools and passages and context.needs_whole_document and _shows_part(context, passages, mapper):
         # A list or summary request shown only parts of its documents: the passages read like an answer and are not.
+        # With one clear target the server reads it (`read_whole_target`); otherwise the model is told to.
         context.tool_state[PARTIAL_EVIDENCE_STATE_KEY] = True
-        hint = WHOLE_DOCUMENT_HINT
+        target = _whole_read_target(context, goal.request_text(), passages)
+        if target:
+            context.tool_state[WHOLE_READ_TARGET_STATE_KEY] = target
+        else:
+            hint = WHOLE_DOCUMENT_HINT
     shown = "\n\n".join(part for part in ("\n".join(n.strip() for n in notes), evidence_text(passages), hint) if part)
     if fixed_tools:
         context.tool_state[PLACED_TOKENS_STATE_KEY] = estimate_tokens(goal.request_text()) + estimate_tokens(shown)
@@ -831,6 +888,7 @@ __all__ = [
     "enrich_chat_identity",
     "fetch_available_connectors",
     "prepare_chat_state",
+    "read_whole_target",
     "refuse_unreadable_scope",
     "start_prefetch",
     "with_mode_instructions",

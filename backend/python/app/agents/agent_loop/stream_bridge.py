@@ -66,6 +66,7 @@ from app.agents.chat_modes.setup import (
     TurnScopeRefused,
     apply_prefetch,
     prepare_chat_state,
+    read_whole_target,
     start_prefetch,
 )
 from app.api.middlewares.identified_caller import loop_caller_refusal
@@ -830,6 +831,7 @@ class _ChatTurn:
     async def apply(self, context: AgentContext, goal: Any, runtime: Any) -> None:  # noqa: ANN401
         prefetched = await self._prefetch if self._prefetch is not None else None
         apply_prefetch(context, goal, prefetched, registry=runtime.tool_registry, log=self._log)
+        await read_whole_target(context, goal, log=self._log)
         # After the merge, so the frame reports what reached the model; emitted even when the
         # prefetch was skipped or found nothing, so a consumer can tell those apart.
         await emit_prefetch_retrieval_context(context, scheduled=self._prefetch is not None, result=prefetched)

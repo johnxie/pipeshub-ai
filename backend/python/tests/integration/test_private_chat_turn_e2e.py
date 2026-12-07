@@ -295,7 +295,13 @@ async def _purchase_order_prefetch(**kwargs: Any) -> PrefetchResult:  # noqa: AN
 
 
 class TestBlockCitations:
-    async def test_each_fact_of_a_passage_of_several_blocks_cites_its_own_block(self) -> None:
+    async def test_each_fact_of_a_passage_of_several_blocks_cites_its_own_block(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # A summary request: at the cpu whole-read size its evidence would shrink to make room for the purchase
+        # order's whole read and drop the inventory passage this answer cites. Sized like an ordinary fetch, the
+        # evidence stays whole and the turn still shows the passages of several blocks this test is about.
+        monkeypatch.setenv("PIPESHUB_PRIVATE_AI_BUDGET", json.dumps({"cpu": {"full_fetch_tokens": CPU.fetch_tokens}}))
         events = await _turn({"query": po.QUESTION, "chatMode": "internal_search"}, _PurchaseOrderModel(),
                              prefetch=_purchase_order_prefetch)
         result = events["RUN_FINISHED"][0]["result"]
@@ -385,7 +391,8 @@ class TestFetchByRef:
 
         model = _FetchByRefModel()
         with patch("app.utils.fetch_full_record.RecordReadGate", _Gate):
-            events = await _turn({"query": "List all actions in the management action plan, each with its owner.",
+            # Not judged a whole-document request, so the server reads nothing itself: the model asks for it.
+            events = await _turn({"query": "Read the management action plan and tell me who owns action 7.",
                                   "chatMode": "internal_search"}, model, prefetch=_plan_prefetch)
         assert FETCH_TOOL in {t["name"] for t in model.tool_dicts[0]}, "fetch is offered on the first call"
         assert _PLAN["id"] not in _humans(model.calls[0])[-1], "the evidence names documents by ref only"
@@ -398,7 +405,9 @@ class TestFetchByRef:
         assert answer.rstrip().endswith(PARTIAL_ANSWER_NOTE)
 
 
-    async def test_a_list_request_answered_from_parts_is_told_to_fetch_and_its_answer_says_it_is_partial(self) -> None:
+    async def test_a_list_request_whose_record_cannot_be_read_is_told_to_fetch_and_its_answer_says_it_is_partial(
+        self,
+    ) -> None:
         from app.agents.agent_loop.private_turn import PARTIAL_ANSWER_NOTE
         from app.agents.chat_modes.setup import WHOLE_DOCUMENT_HINT
 
@@ -447,35 +456,124 @@ _NO_EVIDENCE_QUERIES = [
 ]
 
 
+class _AuditPlanPrefetch:
+    """Evidence from two records: the action plan and the audit report it answers, two passages each."""
+
+    @staticmethod
+    async def prefetch(**kwargs: Any) -> PrefetchResult:  # noqa: ANN401
+        result = await _plan_prefetch(**kwargs)
+        mapper = result.citation_ref_mapper
+        audit = {"id": "rec-audit-0010", "record_name": "Internal Audit Report", "origin": "UPLOAD",
+                 "virtual_record_id": "vr-audit", "frontend_url": fx.FRONTEND,
+                 "block_containers": {"blocks": [{"index": i, "type": "text", "data": f"Finding {i}. " * 20}
+                                                 for i in range(40)], "block_groups": []}}
+        units = [
+            {"virtual_record_id": "vr-audit", "block_index": i, "block_type": "text", "content": f"Finding {i}. " * 20,
+             "block_web_url": fx.build_block_web_url(fx.FRONTEND, audit["id"], i),
+             "metadata": {"recordId": audit["id"], "recordName": audit["record_name"]}}
+            for i in (3, 9)
+        ]
+        mixed = [result.final_results[0], units[0], result.final_results[1], units[1]]
+        for unit in units:
+            mapper.get_or_create_ref(unit["block_web_url"])
+        return PrefetchResult(
+            formatted_context="shown", final_results=mixed,
+            virtual_record_id_to_result={**result.virtual_record_id_to_result, "vr-audit": audit},
+            tool_records=[*result.tool_records, audit], citation_ref_mapper=mapper, is_empty=False, ranked_results=mixed,
+        )
+
+
+class _RecordingGate(_OwnGate):
+    asked: list[list[str]] = []
+
+    async def decide_grants(self, ids: list[str]) -> dict[str, Any]:
+        _RecordingGate.asked.append(list(ids))
+        return await super().decide_grants(ids)
+
+
+class TestTheServerReadsTheOneDocumentAsked:
+    """A whole-document request whose evidence points at one record gets that record read by the server into the
+    first model call (no tool call, so no second call); the marker and the partial note stay. More than one
+    document, or a comparison, keeps the fetch tool."""
+
+    LIST = "List all actions in the management action plan, each with its owner."
+
+    @pytest.fixture(autouse=True)
+    def _gate(self) -> Any:  # noqa: ANN401
+        _RecordingGate.asked = []
+        with patch("app.utils.fetch_full_record.RecordReadGate", _RecordingGate):
+            yield
+
+    async def test_one_clear_target_is_read_into_the_first_call(self) -> None:
+        from app.agents.agent_loop.private_turn import PARTIAL_ANSWER_NOTE
+        from app.agents.chat_modes.setup import WHOLE_DOCUMENT_HINT, WHOLE_READ_NOTE
+
+        model = _Model()
+        events = await _turn({"query": self.LIST, "chatMode": "internal_search"}, model, prefetch=_plan_prefetch)
+        assert len(model.calls) == 1, "answered in one model call"
+        human = _humans(model.calls[0])[-1]
+        evidence, read = human.split(WHOLE_READ_NOTE)
+        assert _PLAN["id"] not in evidence, "the evidence names documents by ref only"
+        positions = [read.index(f"Action {i}:") for i in range(5)]
+        assert positions == sorted(positions), "read from its start, in order"
+        assert re.search(rf"\[record continues; \d+ of {len(_PLAN_ITEMS)} sections shown\]", read)
+        assert WHOLE_DOCUMENT_HINT not in human
+        assert _RecordingGate.asked == [[_PLAN["id"]]], "the asker's access was checked for the read"
+        assert events["RUN_FINISHED"][0]["result"]["answer"].rstrip().endswith(PARTIAL_ANSWER_NOTE)
+
+    @pytest.mark.parametrize("query", [
+        "Compare the management action plan and the internal audit report.",
+        "List all actions in the management action plan and all findings in the audit report.",
+    ])
+    async def test_two_documents_keep_the_fetch_tool(self, query: str) -> None:
+        from app.agents.chat_modes.setup import WHOLE_DOCUMENT_HINT, WHOLE_READ_NOTE
+
+        model = _Model()
+        await _turn({"query": query, "chatMode": "internal_search"}, model, prefetch=_AuditPlanPrefetch.prefetch)
+        human = _humans(model.calls[0])[-1]
+        assert WHOLE_READ_NOTE not in human and _RecordingGate.asked == []
+        assert human.endswith(WHOLE_DOCUMENT_HINT)
+
+    async def test_a_comparison_within_one_documents_evidence_keeps_the_fetch_tool(self) -> None:
+        from app.agents.chat_modes.setup import WHOLE_READ_NOTE
+
+        model = _Model()
+        await _turn({"query": "Compare all actions in the management action plan with each other.",
+                     "chatMode": "internal_search"}, model, prefetch=_plan_prefetch)
+        assert WHOLE_READ_NOTE not in _humans(model.calls[0])[-1] and _RecordingGate.asked == []
+
+
 class TestAWholeRecordReadFitsThePrompt:
-    """A whole-record read may use up to `full_fetch_tokens`, within what the context's low-water mark leaves after
-    the history, the request and the evidence: the call that carries it fits the cpu prompt cap, keeps the history,
-    and the record arrives whole up to its "continues" line (no later layer cuts its tail)."""
+    """The server's whole read may use up to `full_fetch_tokens`, within what the context's low-water mark leaves
+    after the history, the request and the evidence: the first call fits the cpu prompt cap, keeps the history, and
+    the record arrives whole up to its "continues" line (no later layer cuts its tail)."""
 
     @pytest.mark.parametrize("with_history", [False, True], ids=["first-turn", "history-at-cap"])
-    @pytest.mark.parametrize("full", [1_200, 2_400])
-    async def test_the_call_after_the_fetch_fits_max_prompt_tokens(
+    @pytest.mark.parametrize("full", [1_200, 1_800, 2_400])
+    async def test_the_first_call_fits_max_prompt_tokens(
         self, full: int, with_history: bool, monkeypatch: pytest.MonkeyPatch, record_property: Any,  # noqa: ANN401
     ) -> None:
+        from app.agents.chat_modes.setup import WHOLE_READ_NOTE
+
         monkeypatch.setenv("PIPESHUB_PRIVATE_AI_BUDGET", json.dumps({"cpu": {"full_fetch_tokens": full}}))
         monkeypatch.setattr(sys.modules[__name__], "_PLAN_ITEMS", [
             f"Action {i}: item {i} of the plan, owned by owner {i}. " + "Detail of the action and its evidence. " * 6
             for i in range(120)
         ])
         history = TestARealSizedCpuTurn()._history() if with_history else []
-        model = _FetchByRefModel()
+        model = _Model()
         with patch("app.utils.fetch_full_record.RecordReadGate", _OwnGate):
             await _turn({"query": "List all actions in the management action plan, each with its owner.",
                          "chatMode": "internal_search", "previousConversations": history}, model, prefetch=_plan_prefetch)
-        after = model.calls[1]
-        size = _prompt_tokens(after, model.tool_dicts[0])
-        fetched = _text(after[-1])
-        record_property("prompt_tokens_after_fetch", size)
-        record_property("fetch_tokens", estimate_tokens(fetched))
+        [call] = model.calls
+        size = _prompt_tokens(call, model.tool_dicts[0])
+        read = _humans(call)[-1].split(WHOLE_READ_NOTE)[1]
+        record_property("prompt_tokens", size)
+        record_property("read_tokens", estimate_tokens(read))
         assert size <= CPU.max_prompt_tokens
-        assert CPU.fetch_tokens < estimate_tokens(fetched) <= full, "the whole read used more than an ordinary fetch"
-        assert "[record continues;" in fetched and "Do NOT use external URLs as citations." in fetched, "its tail was kept"
-        assert [_text(m) for m in after if m.type == "ai" and _text(m)] == [h["content"] for h in history[1::2]]
+        assert CPU.fetch_tokens < estimate_tokens(read) <= full, "the whole read used more than an ordinary fetch"
+        assert "[record continues;" in read and "Do NOT use external URLs as citations." in read, "its tail was kept"
+        assert [_text(m) for m in call if m.type == "ai"] == [h["content"] for h in history[1::2]]
 
 
 class TestEveryCpuTurnGetsEvidence:
@@ -753,7 +851,9 @@ class TestNoExtraWorkOffTheCompactProfiles:
     async def test_the_compact_work_is_not_done(self, mode: str) -> None:
         from app.agents.agent_loop import private_turn
         from tests.integration.test_chat_turn_off_compact_golden import _CASES, _CONFIGS
-        from tests.integration.test_chat_turn_off_compact_golden import _run as run_golden
+        from tests.integration.test_chat_turn_off_compact_golden import (
+            _run as run_golden,
+        )
 
         refs = private_turn.record_ids_for_refs
         mapped: list[list[str]] = []

@@ -31,6 +31,8 @@ MESSAGE_BUDGET_STATE_KEY: Final = "private_message_budget"
 HISTORY_TOKENS_STATE_KEY: Final = "private_history_tokens"
 # Tokens of this turn's user message as placed: the request, the evidence and its notes.
 PLACED_TOKENS_STATE_KEY: Final = "private_placed_tokens"
+# The record a whole-document request is about, read by the server into the first model call (`setup.py`).
+WHOLE_READ_TARGET_STATE_KEY: Final = "private_whole_read_target"
 # Set when a fetch meant to read a whole record stopped before its end: the answer then covers only part of it.
 PARTIAL_READ_STATE_KEY: Final = "private_partial_read"
 # Set when a request that needs whole documents was shown only parts of them: an answer given without a fetch then
@@ -142,9 +144,9 @@ WHOLE_TURN_EVIDENCE_FLOOR_TOKENS: Final = 300
 def evidence_share(context: AgentContext | Any, request_text: str) -> int | None:  # noqa: ANN401
     """Tokens this turn's prefetched evidence may use: the mode's evidence budget, made smaller when the messages'
     budget (the prompt cap less the system prompt and tools) cannot hold the replayed history, this request, the
-    evidence and the fetch reserve. A turn that needs whole documents reserves a whole-record read
-    (`whole_fetch_tokens`) in place of an ordinary fetch. Evidence is what gives way, never history or the fetch
-    reserve, and a smaller share is logged."""
+    evidence and the fetch reserve. A turn that needs whole documents, on a fixed-tool profile, reserves a
+    whole-record read (`whole_fetch_tokens`) within the low-water room in place of an ordinary fetch. Evidence is
+    what gives way, never history or the fetch reserve, and a smaller share is logged."""
     budget = turn_profile(context).budget
     state = getattr(context, "tool_state", None) or {}
     room = state.get(MESSAGE_BUDGET_STATE_KEY)
@@ -157,10 +159,15 @@ def evidence_share(context: AgentContext | Any, request_text: str) -> int | None
     free = room - history - request - _TURN_FRAMING_TOKENS
     reserve = budget.fetch_tokens or 0
     share = max(0, min(budget.evidence_tokens, free - reserve))
-    if getattr(context, "needs_whole_document", False):
-        # The whole read takes the room, but the evidence keeps enough to show which document to read (its ref).
+    if getattr(context, "needs_whole_document", False) and fixed_tool_turn(context):
+        # The whole read takes the room a tool result may keep (under the low-water mark, as `fetch_tokens_left`
+        # measures it); the evidence gives way, lowest-ranked passages first, but keeps enough to show which
+        # document to read (its ref).
+        from app.agent_loop_lib.context.watermark import LOW_WATER_FRACTION
+
+        kept = int(room * (1 - LOW_WATER_FRACTION)) - history - request - _TURN_FRAMING_TOKENS
         reserve = whole_fetch_tokens(budget) or reserve
-        share = min(share, max(free - reserve, WHOLE_TURN_EVIDENCE_FLOOR_TOKENS, 0))
+        share = min(share, max(kept - reserve, WHOLE_TURN_EVIDENCE_FLOOR_TOKENS, 0))
     if share < budget.evidence_tokens:
         logger.info("evidence.shrunk_for_prompt", extra={
             "evidence_tokens": budget.evidence_tokens, "share_tokens": share, "message_budget_tokens": room,
@@ -263,7 +270,7 @@ async def seed_private_history(agent: Agent, context: AgentContext, profile: Cha
 __all__ = [
     "FETCH_SPENT_STATE_KEY", "HISTORY_TOKENS_STATE_KEY", "MESSAGE_BUDGET_STATE_KEY", "PARTIAL_ANSWER_NOTE",
     "PARTIAL_EVIDENCE_STATE_KEY", "PARTIAL_READ_STATE_KEY", "PLACED_TOKENS_STATE_KEY", "PROFILE_STATE_KEY",
-    "SHOWN_STATE_KEY",
+    "SHOWN_STATE_KEY", "WHOLE_READ_TARGET_STATE_KEY",
     "answered_from_part", "evidence_share", "fetch_chars_within", "fetch_tokens_left", "note_fetch_spent", "private_stream_text",
     "record_ids_for_refs", "seed_private_history", "shown_record_ids", "turn_profile", "whole_fetch_tokens", "with_partial_note",
 ]

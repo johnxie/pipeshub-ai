@@ -371,7 +371,12 @@ class TestAWholeReadsRoom:
         assert ordinary == 1_200  # CPU evidence budget: there is room for it and the ordinary reserve
         # 3,200 - 1,200 history - the request - 2,400 reserve - 64 framing leaves nothing: the evidence keeps its floor.
         assert whole == WHOLE_TURN_EVIDENCE_FLOOR_TOKENS
-        assert WHOLE_TURN_EVIDENCE_FLOOR_TOKENS < evidence_share(self._context(2_400, whole=True), request) < ordinary
+        # 70 % of 3,200 (the low-water room a whole read may use) - the request - 64 framing - a 1,200 whole read.
+        assert WHOLE_TURN_EVIDENCE_FLOOR_TOKENS < evidence_share(self._context(1_200, whole=True), request) < ordinary
+        # Off a fixed-tool profile nothing is reserved for a whole read.
+        cloud = self._context(2_400, history=1_200, whole=True)
+        cloud.tool_state[PROFILE_STATE_KEY] = CLOUD_PROFILE
+        assert evidence_share(cloud, request) is None or evidence_share(cloud, request) >= ordinary
         # Never more than an ordinary turn's share, floor or not.
         assert evidence_share(self._context(2_400, history=2_400, whole=True), request) == evidence_share(
             self._context(2_400, history=2_400), request)
