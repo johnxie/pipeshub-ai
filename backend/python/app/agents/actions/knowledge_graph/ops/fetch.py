@@ -265,6 +265,12 @@ _SHOWING_FORMAT = "\n[showing {shown} of {total} sections]"
 _CONTINUES_FORMAT = "\n[record continues; {shown} of {total} sections shown]"
 SHOWING_NOTE_CHARS = max(len(f.format(shown=99_999, total=99_999)) for f in (_SHOWING_FORMAT, _CONTINUES_FORMAT))
 REF_NOT_SHOWN_NOTE = "is not a document shown in this turn"
+# Records this turn has read whole (Private mode), so a repeat whole read is answered with a fixed line.
+WHOLE_READ_RECORDS_KEY = "private_whole_read_records"
+REPEAT_WHOLE_READ_NOTE = (
+    "[This record was already read in full for this request; reading it again shows nothing new. Answer from what "
+    "was read, and say what it does not cover.]"
+)
 # A whole-record read in a Private mode is in reading order up to this many times the mode's whole-read size, and ranked by
 # the request beyond it: on long records whose items are spread out, in-order reads showed 0-2 items where ranked
 # reads showed 4-10 (3,000-token fetch, long-set full-record questions).
@@ -444,6 +450,13 @@ async def execute_fetch_record(
     ))
     # A Private mode reads within what the turn has left, a whole read with more room (None: today's sizing).
     private_tokens = fetch_tokens_left(context, whole=wants_everything)
+    read_whole: set[str] = context.tool_state.setdefault(WHOLE_READ_RECORDS_KEY, set()) if private_tokens is not None else set()
+    if wants_everything and read_whole:
+        # A second whole read of a record shows what the first one did (same order or ranking, less room): a small
+        # model repeats the call instead of answering. Records not read whole yet are still read.
+        record_ids = [record_id for record_id in record_ids if record_id not in read_whole]
+        if not record_ids:
+            return ToolOutput(success=True, data=REPEAT_WHOLE_READ_NOTE), citation_ref_mapper
     if private_tokens is not None and private_tokens < MIN_PRIVATE_FETCH_TOKENS:
         if wants_everything:
             context.tool_state[PARTIAL_READ_STATE_KEY] = True
@@ -651,6 +664,8 @@ async def execute_fetch_record(
                     budget.charge_framing(note)
                     rendered += note
             if private_tokens is not None:
+                if wants_everything:
+                    read_whole.add(record_key)
                 note = _showing_note(record, outcome, whole=wants_everything)
                 if note and wants_everything:
                     context.tool_state[PARTIAL_READ_STATE_KEY] = True

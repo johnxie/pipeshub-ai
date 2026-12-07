@@ -146,7 +146,10 @@ class TestAWholeRecordRead:
     @staticmethod
     def _sizes() -> tuple[int, int]:
         from app.agents.actions.knowledge_graph.ops.fetch import WHOLE_IN_ORDER_FACTOR
-        from app.agents.agent_loop.private_turn import fetch_chars_within, whole_fetch_tokens
+        from app.agents.agent_loop.private_turn import (
+            fetch_chars_within,
+            whole_fetch_tokens,
+        )
         from app.utils.record_block_selection import estimate_render_chars
 
         def chars(blocks: int) -> int:
@@ -363,7 +366,10 @@ class TestAWholeReadsRoom:
         assert fetch_tokens_left(context, whole=True) == CPU_FETCH
 
     def test_a_whole_document_turn_shrinks_its_evidence_and_never_its_history(self) -> None:
-        from app.agents.agent_loop.private_turn import WHOLE_TURN_EVIDENCE_FLOOR_TOKENS, evidence_share
+        from app.agents.agent_loop.private_turn import (
+            WHOLE_TURN_EVIDENCE_FLOOR_TOKENS,
+            evidence_share,
+        )
 
         request = "List every obligation in the register."
         ordinary = evidence_share(self._context(2_400, history=1_200), request)
@@ -395,3 +401,61 @@ class TestAWholeReadsRoom:
         assert CPU_FETCH < estimate_tokens(text) <= 1_800
         ordinary = await _fetch(self._context(1_800, placed=200), [_text_record("b", 400, 400)])
         assert estimate_tokens(ordinary) <= CPU_FETCH
+
+
+class TestARepeatedWholeRead:
+    """A second whole read of a record in the same turn is answered with one fixed line and reads nothing: a small
+    model repeated the call after the record was already read (by the server or by its own fetch)."""
+
+    @staticmethod
+    async def _read(context: Any, records: list[dict[str, Any]], ids: list[str], **kwargs: object) -> tuple[str, MagicMock]:  # noqa: ANN401
+        structured = MagicMock()
+        structured.coroutine = AsyncMock(side_effect=lambda record_ids, reason: {
+            "ok": True, "records": [r for r in records if r["id"] in record_ids], "not_available_ids": [],
+        })
+        with patch("app.utils.fetch_full_record.create_fetch_full_record_tool", return_value=structured):
+            output, _ = await execute_fetch_record(
+                context=context, virtual_records={}, citation_ref_mapper=None, record_ids=ids, reason="r", **kwargs,
+            )
+        return str(output.data), structured
+
+    async def test_the_second_whole_read_of_a_record_is_refused_and_costs_nothing(self) -> None:
+        from app.agents.actions.knowledge_graph.ops.fetch import REPEAT_WHOLE_READ_NOTE
+        from app.agents.agent_loop.private_turn import FETCH_SPENT_STATE_KEY
+
+        context = _private_context(retrieval_service=_hits("b", [5]))
+        record = _text_record("b", 400, 400)
+        first, _ = await self._read(context, [record], ["rec-b"], whole_record=True)
+        spent = context.tool_state[FETCH_SPENT_STATE_KEY]
+        second, structured = await self._read(context, [record], ["rec-b"], whole_record=True)
+        assert _shown(first, "b") and second == REPEAT_WHOLE_READ_NOTE
+        structured.coroutine.assert_not_awaited()
+        assert context.tool_state[FETCH_SPENT_STATE_KEY] == spent
+
+    async def test_a_record_not_read_whole_yet_is_still_read(self) -> None:
+        context = _private_context(retrieval_service=_hits("b", [5]))
+        records = [_text_record("b", 400, 400), _text_record("c", 3, 40)]
+        await self._read(context, records, ["rec-b"], whole_record=True)
+        text, structured = await self._read(context, records, ["rec-b", "rec-c"], whole_record=True)
+        structured.coroutine.assert_awaited_once_with(record_ids=["rec-c"], reason="r")
+        assert _shown(text, "c") == {0, 1, 2} and not _shown(text, "b")
+
+    async def test_an_ordinary_read_after_a_whole_one_is_not_refused(self) -> None:
+        from app.agents.actions.knowledge_graph.ops.fetch import REPEAT_WHOLE_READ_NOTE
+
+        context = _private_context(retrieval_service=_hits("b", [350]))
+        record = _text_record("b", 400, 400)
+        await self._read(context, [record], ["rec-b"], whole_record=True)
+        text, _ = await self._read(context, [record], ["rec-b"])
+        assert text != REPEAT_WHOLE_READ_NOTE
+
+    async def test_cloud_reads_again_as_before(self) -> None:
+        from app.agents.actions.knowledge_graph.ops.fetch import REPEAT_WHOLE_READ_NOTE
+
+        context = _context(retrieval_service=_hits("b", [5]))
+        context.tool_state[PROFILE_STATE_KEY] = CLOUD_PROFILE
+        record = _text_record("b", 40, 40)
+        await self._read(context, [record], ["rec-b"], whole_record=True)
+        text, structured = await self._read(context, [record], ["rec-b"], whole_record=True)
+        assert text != REPEAT_WHOLE_READ_NOTE
+        structured.coroutine.assert_awaited_once()

@@ -521,6 +521,14 @@ class TestTheServerReadsTheOneDocumentAsked:
         assert _RecordingGate.asked == [[_PLAN["id"]]], "the asker's access was checked for the read"
         assert events["RUN_FINISHED"][0]["result"]["answer"].rstrip().endswith(PARTIAL_ANSWER_NOTE)
 
+    async def test_a_fetch_of_the_record_the_server_read_is_answered_with_one_line(self) -> None:
+        from app.agents.actions.knowledge_graph.ops.fetch import REPEAT_WHOLE_READ_NOTE
+
+        model = _FetchByRefModel()
+        await _turn({"query": self.LIST, "chatMode": "internal_search"}, model, prefetch=_plan_prefetch)
+        assert REPEAT_WHOLE_READ_NOTE in _text(model.calls[1][-1])
+        assert _RecordingGate.asked == [[_PLAN["id"]]], "the record was read once"
+
     @pytest.mark.parametrize("query", [
         "Compare the management action plan and the internal audit report.",
         "List all actions in the management action plan and all findings in the audit report.",
