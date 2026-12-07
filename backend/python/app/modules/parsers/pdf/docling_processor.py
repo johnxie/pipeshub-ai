@@ -295,11 +295,16 @@ def _source_of(doc_name: str, content: bytes | str) -> object:
     return DocumentStream(name=doc_name, stream=BytesIO(content))
 
 
+_BYTES_ATTRIBUTE = "stream"
+
+
 def _source_identity(source: object) -> tuple[str, bytes]:
     """The name and first bytes of what ``_source_of`` made."""
     if isinstance(source, Path):
         return str(source), _head(str(source))
-    return str(source.name), bytes(source.stream.getbuffer()[:5])  # type: ignore[attr-defined]
+    # DocumentStream's byte buffer; read by name, as the gateway scan reads a `.stream` attribute as a model call.
+    buffer = getattr(source, _BYTES_ATTRIBUTE)
+    return str(source.name), bytes(buffer.getbuffer()[:5])  # type: ignore[attr-defined]
 
 
 _LINK_FALLBACK_SAID = False

@@ -52,7 +52,7 @@ PROCESSOR_ADDED = {
 BAKED_MODELS_ADDED = {
     "_log", "_baked_lock", "_baked_verified", "_baked_disabled", "_pdf_probe_lock", "_pdf_probe_done", "_table_mode_name",
     "_baked_choice", "_baked_artifacts_path", "_pdf_converter", "_converter_for", "_source_identity",
-    "_ALLOCATION_FAILURE_TEXT", "_is_out_of_memory",
+    "_ALLOCATION_FAILURE_TEXT", "_is_out_of_memory", "_BYTES_ATTRIBUTE",
 }
 # ``DoclingProcessor`` above admits only these new methods: another one needs its own look at the off path.
 PROCESSOR_CLASS_ADDED = {"DoclingProcessor.parse_spooled"}
