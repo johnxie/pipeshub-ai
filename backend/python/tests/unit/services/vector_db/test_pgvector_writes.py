@@ -76,6 +76,7 @@ async def test_a_metadata_key_merge_keeps_the_rest_of_the_metadata() -> None:
     deep, shallow = tx.sql
     assert "jsonb_set(pt.payload || ($3::jsonb - 'metadata'), '{metadata}'" in deep
     assert "pt.payload->'metadata'" in deep
+    assert "PROJECT" not in deep and "recordType" not in deep      # the value and the key travel in the bound document, never in the statement text
     assert "SET payload = pt.payload || $3::jsonb," in shallow
 
 
@@ -85,31 +86,6 @@ def test_a_payload_merge_cannot_move_a_point() -> None:
     assert writes._merge_args({"a": 1, "connectorIds": ["c"], "page_content": "t"}) == ('{"a":1}', "t")
     with pytest.raises(PgVectorError, match="may not change"):      # a dotted key names the same field: the same refusal
         writes._merge_args({"metadata.blockId": "other"})
-
-
-def test_a_dotted_payload_key_sets_one_value_and_leaves_the_object_around_it() -> None:
-    doc, content = writes._merge_args({"a": 1, "metadata.unitKind": "symbol"})
-    assert (json.loads(doc), content) == ({"a": 1, "metadata": {"unitKind": "symbol"}}, None)
-
-
-@pytest.mark.asyncio
-async def test_a_merge_of_a_dotted_key_is_a_jsonb_set_at_its_path_and_binds_every_value() -> None:
-    from app.services.vector_db.pgvector.sql_filters import Compiled
-
-    class Tx(RecordingTx):
-        args: list = []
-
-        async def execute(self, sql: str, *args: object) -> str:
-            self.args.append(args)
-            return await super().execute(sql, *args)
-
-    tx = Tx()
-    await writes.merge_payload(tx, A, 1, {"metadata.unitKind": "symbol"}, Compiled("p.x = ANY($5::text[])", [["v"]]), None)
-    sql = tx.sql[0]
-    # the key is merged into the stored metadata (its other keys kept) by a jsonb_set at '{metadata}'; the value travels in the bound document
-    assert "jsonb_set(pt.payload || ($3::jsonb - 'metadata'), '{metadata}'" in sql and "pt.payload->'metadata'" in sql
-    assert json.loads(tx.args[0][2]) == {"metadata": {"unitKind": "symbol"}} and tx.args[0][4] == ["v"]
-    assert "symbol" not in sql and "unitKind" not in sql
 
 
 def test_the_only_string_built_statements_are_the_six_that_splice_a_compiled_filter() -> None:

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
@@ -376,6 +377,29 @@ async def test_a_dotted_payload_key_marks_the_symbol_points_by_an_exclusion_and_
     assert {r["model"] for r in rows} == {"p:m:8"}                      # the rest of the object stayed
     with pytest.raises(PgVectorError, match="may not change"):
         await store.set_payload("records", {"metadata.blockId": "z"}, flt(A, blockId="other"))
+
+
+async def test_a_dotted_key_merged_into_a_point_that_already_holds_it_replaces_its_value_and_keeps_the_other_keys(store) -> None:
+    """The merged value wins over the stored one (a point written with ``unitKind=old`` takes ``symbol``), and the metadata keys around it survive."""
+    p = point(A, "stale")
+    await store.upsert_points("records", [dataclasses.replace(p, payload={**p.payload, "metadata": {**p.payload["metadata"], "unitKind": "old"}})])
+    await store.set_payload("records", {"metadata.unitKind": "symbol"}, flt(A, blockId="stale"))
+    row = (await sql(store, "SELECT pt.payload->'metadata' AS meta FROM retrieval.point_text pt JOIN retrieval.points p USING (org_id, point_sk) "
+                            "WHERE p.org_id = $1 AND p.block_id = 'stale'", A))[0]
+    meta = json.loads(row["meta"])
+    assert meta["unitKind"] == "symbol" and meta["embeddingModel"] == "p:m:8" and meta["blockId"] == "stale"
+
+
+async def test_a_dotted_key_merged_into_a_point_with_no_metadata_adds_it_and_leaves_the_payload_a_value(store) -> None:
+    """A point whose stored payload has no ``metadata`` object at all (an old row): the key is added under a new object, and the payload does not
+    become NULL (``NULL || x`` is NULL, so the stored object is read as empty)."""
+    await store.upsert_points("records", [point(A, "bare")])
+    await sql(store, "UPDATE retrieval.point_text pt SET payload = payload - 'metadata' FROM retrieval.points p "
+                     "WHERE pt.org_id = p.org_id AND pt.point_sk = p.point_sk AND p.org_id = $1 AND p.block_id = 'bare'", A)
+    await store.set_payload("records", {"metadata.unitKind": "symbol"}, flt(A, blockId="bare"))
+    row = (await sql(store, "SELECT pt.payload AS payload FROM retrieval.point_text pt JOIN retrieval.points p USING (org_id, point_sk) "
+                            "WHERE p.org_id = $1 AND p.block_id = 'bare'", A))[0]
+    assert row["payload"] is not None and json.loads(row["payload"]) == {"metadata": {"unitKind": "symbol"}}
 
 
 async def test_the_first_write_defines_the_orgs_space_and_another_dimension_is_refused(store) -> None:
