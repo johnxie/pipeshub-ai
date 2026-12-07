@@ -48,11 +48,14 @@ PROCESSOR_ADDED = {
     "_source_of", "_job_input", "_head", "_parse_document_file_in_worker", "DoclingProcessor", "_LINK_FALLBACK_SAID",
 }
 # The models in the image: where the PDF pipeline reads them, the once-per-process check of that directory (a lock and
-# two flags), and the choice of converter by format. A document that is not a PDF takes the same path as before.
+# two flags, and the lock the shared converter is built and dropped under), and the choice of converter by format. A document that is not a PDF takes the same path as before.
 BAKED_MODELS_ADDED = {
     "_log", "_baked_lock", "_baked_verified", "_baked_disabled", "_pdf_probe_lock", "_pdf_probe_done", "_table_mode_name",
     "_baked_choice", "_baked_artifacts_path", "_pdf_converter", "_converter_for", "_source_identity",
     "_ALLOCATION_FAILURE_TEXT", "_is_out_of_memory", "_BYTES_ATTRIBUTE",
+    # the shared converter under one lock (built and dropped under it), so a build in flight cannot outlive a rejection
+    "_converter_lock", "_converter", "_reset_converter", "_build_converter",
+    "_get_converter",  # the ``_get_converter.cache_clear`` assignment (the function itself is re-pinned below)
 }
 # ``DoclingProcessor`` above admits only these new methods: another one needs its own look at the off path.
 PROCESSOR_CLASS_ADDED = {"DoclingProcessor.parse_spooled"}
@@ -79,7 +82,7 @@ LAZY_IMPORT_IMPORTS = {
 LAZY_IMPORT_REPINNED = {
     "DoclingProcessor.__init__": "2530d7f496cd4485",
     "if:TYPE_CHECKING": "e2172f92759e8033",
-    "_get_converter": "7e977af189c7c9b1",
+    "_get_converter": "dee69babc587678b",
     "_parse_document_in_worker": "548169b9256e465e",
     "assign:DOCLING_ROUTED_FORMATS": None,  # removed: ``docling_routed_formats()`` returns the same tuple
 }

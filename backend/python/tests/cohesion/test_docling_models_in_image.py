@@ -176,7 +176,9 @@ def test_the_log_line_is_described_as_written_on_the_first_pdf() -> None:
     assert "startup" not in line.lower() and "first PDF" in line
 
 
-def _run_script_with_fake_docker(tmp_path: Path, script_dir: Path, case: str) -> subprocess.CompletedProcess[str]:
+def _run_script_with_fake_docker(
+    tmp_path: Path, script_dir: Path, case: str, *, redis_answers: bool = True
+) -> subprocess.CompletedProcess[str]:
     """Runs a case of the image script with a `docker` that has a dead service: health checks fail, `inspect` says
     exited 137 and OOM killed, everything else succeeds. The wait loop must stop at once, not after 240 s."""
     shim = tmp_path / "docker"
@@ -185,7 +187,7 @@ def _run_script_with_fake_docker(tmp_path: Path, script_dir: Path, case: str) ->
         'case "$*" in\n'
         '  *"docker inspect"*|inspect*) echo "false 137 true";;\n'
         '  *urllib.request*) exit 1;;\n'
-        '  exec*) echo PONG;;\n'
+        f'  exec*) {"echo PONG" if redis_answers else "exit 1"};;\n'
         "esac\nexit 0\n"
     )
     shim.chmod(0o755)
@@ -194,6 +196,15 @@ def _run_script_with_fake_docker(tmp_path: Path, script_dir: Path, case: str) ->
         ["bash", str(script_dir / "docling_offline_first_parse.sh"), "fake-image", case],
         env=env, capture_output=True, text=True, timeout=60, check=False,
     )
+
+
+def test_redis_that_dies_before_it_answers_fails_the_case_at_once_with_its_state(tmp_path: Path) -> None:
+    """The wait for Redis ends when the container is gone or has exited (here OOM killed), not after the case's timeout."""
+    done = _run_script_with_fake_docker(
+        tmp_path, REPO_ROOT / "deployment" / "docker-compose" / "tests", "no_hub_requests", redis_answers=False
+    )
+    assert done.returncode == 1, done
+    assert "redis did not become ready" in done.stderr and "OOM killed (exit code 137)" in done.stderr, done.stderr
 
 
 def test_a_service_that_dies_while_the_script_waits_fails_the_case_with_its_oom_state(tmp_path: Path) -> None:
@@ -230,3 +241,12 @@ def test_the_fixture_pdfs_are_binary_for_git_so_a_diff_of_them_decodes() -> None
         cwd=REPO_ROOT, capture_output=True, text=True, check=True,
     )
     assert [line.rsplit(": ", 1)[1] for line in done.stdout.splitlines()] == ["set"] * len(fixtures), done.stdout
+
+
+def test_the_docs_separate_checking_a_directory_from_filling_the_cache() -> None:
+    advanced = (REPO_ROOT / "deployment" / "docker-compose" / "ADVANCED_DEPLOYMENT.md").read_text()
+    assert "downloads nothing" in advanced and "with no\n  subcommand" in advanced
+    guide = (REPO_ROOT / "docs" / "agent-harness-v2" / "guides" / "air-gapped-install.md").read_text()
+    fill = guide[guide.index("run --rm --no-deps -w /app/python"):]
+    fill = fill[: fill.index("docling_models") + len("docling_models")]
+    assert "-e PIPESHUB_DOCLING_MODELS_DIR=off" in fill, fill

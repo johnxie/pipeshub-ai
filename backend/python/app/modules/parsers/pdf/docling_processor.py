@@ -39,6 +39,7 @@ from app.services.resource_governor.lanes import (
 )
 from app.utils.converters.docling_doc_to_blocks import DoclingDocToBlocksConverter
 from app.utils.env_config import env_choice
+from app.utils.error_class import log_failure
 from app.utils.lazy_heavy import ensure_docling, require_off_loop
 from app.utils.pdf_utils import PAGE_BATCH_SIZE, get_pdf_page_count  # noqa: F401 - re-exported
 from app.utils.pool_worker import run_and_release, start_housekeeping
@@ -130,8 +131,30 @@ def _get_process_pool() -> ProcessPoolExecutor:
 
 
 
-@lru_cache(maxsize=1)
+# The shared converter. It is built, and dropped when Docling rejects the models in the image, under one lock, so a
+# converter another thread was building when the models were rejected cannot be stored over the rebuilt one.
+_converter_lock = threading.RLock()
+_converter: "DocumentConverter | None" = None
+
+
 def _get_converter() -> "DocumentConverter":
+    global _converter  # noqa: PLW0603
+    with _converter_lock:
+        if _converter is None:
+            _converter = _build_converter()
+        return _converter
+
+
+def _reset_converter() -> None:
+    global _converter  # noqa: PLW0603
+    with _converter_lock:
+        _converter = None
+
+
+_get_converter.cache_clear = _reset_converter  # type: ignore[attr-defined]  # the name callers and tests know it by
+
+
+def _build_converter() -> "DocumentConverter":
     from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
     from docling.datamodel.base_models import InputFormat
     from docling.datamodel.pipeline_options import (
@@ -250,6 +273,7 @@ def _pdf_converter() -> "DocumentConverter":
             return _get_converter()
         converter = _get_converter()
         directory, source, reason = _baked_choice(_table_mode_name())
+        failure: Exception | None = None
         if directory is not None:
             from docling.datamodel.base_models import InputFormat
 
@@ -258,14 +282,20 @@ def _pdf_converter() -> "DocumentConverter":
             except Exception as error:  # any failure but a lack of memory means the directory is not usable
                 if _is_out_of_memory(error):
                     raise
-                source, reason = "hub", f"{type(error).__name__}: {error}"
+                source, reason, failure = "hub", "rejected", error
             if source == "hub":
-                # Before the cache is cleared: a thread rebuilding in between must not read the same directory again.
-                _baked_disabled = True
-                _get_converter.cache_clear()
-                converter = _get_converter()
-        if source == "hub" and directory is not None:
-            _log.error("docling.models.source source=%s reason=%s", source, reason)
+                # One lock for the flag, the clear and the rebuild, and for every build: a converter another thread
+                # started before the flag was set is stored before this runs, and is cleared with the rest.
+                with _converter_lock:
+                    _baked_disabled = True
+                    _get_converter.cache_clear()
+                    converter = _get_converter()
+        if failure is not None:
+            # The model's own error text is content: the line carries the class, not the text.
+            log_failure(
+                _log, f"docling.models.source source={source} reason={reason}", failure, level=logging.ERROR,
+                include_error_text=False,
+            )
         elif source == "hub":
             _log.warning("docling.models.source source=%s reason=%s", source, reason)
         else:

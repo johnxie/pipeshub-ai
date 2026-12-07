@@ -7,6 +7,7 @@ reads that directory through Docling's ``artifacts_path``; see ``docling_process
     python -m app.modules.parsers.pdf.docling_models            # report the baked models, or fill the HF cache
     python -m app.modules.parsers.pdf.docling_models verify [DIR]  # check a directory against the pins below
     python -m app.modules.parsers.pdf.docling_models bake DIR [--licences DIR]   # image build step
+                                                       # (--licences: deployment/docling-models/LICENSES, when run outside the image build)
 
 Fill the cache only for an image built with ``BUNDLE_DOCLING_MODELS=0``, or with ``PIPESHUB_DOCLING_MODELS_DIR=off``:
 run it once with a route out, against the volume the install mounts at HF_HOME (Compose: ``pipeshub_hf_cache``), then
@@ -18,6 +19,7 @@ Top-level imports are the standard library only: the image build stage runs this
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import shutil
@@ -35,7 +37,7 @@ TOKEN_FILE = "/run/secrets/HF_TOKEN"
 
 @dataclass(frozen=True)
 class FilePin:
-    """One file of a model: its size and, for a large file, its sha256."""
+    """One file of a model: its size and its sha256 (``None`` skips the hash; every pinned file has one)."""
 
     size: int
     sha256: str | None = None
@@ -67,8 +69,8 @@ DOCLING_PDF_MODELS: tuple[ModelPin, ...] = (
         revision="8f39ad3c0b4c58e9c2d2c84a38465abf757272d8",
         upstream_ref="main",
         files={
-            "config.json": FilePin(3268),
-            "preprocessor_config.json": FilePin(444),
+            "config.json": FilePin(3268, "fdea30805ce2f5666b147fca941dcdd27ad468e27d6ed21902207d3da056a97d"),
+            "preprocessor_config.json": FilePin(444, "cd38cd59999e7a95d68e487fbe5132df3d4e5c32a0836add57e6126ba0c4eaf1"),
             "model.safetensors": FilePin(
                 171658996, "00333a43451945aaf89db8ca9c0a17e75d1537c17db60fdb91aa95f4c7929e0c"
             ),
@@ -83,11 +85,15 @@ DOCLING_PDF_MODELS: tuple[ModelPin, ...] = (
         revision="fc0f2d45e2218ea24bce5045f58a389aed16dc23",
         upstream_ref="v2.3.0",
         files={
-            f"{_TF}/accurate/tm_config.json": FilePin(7060),
+            f"{_TF}/accurate/tm_config.json": FilePin(
+                7060, "984e122ceb8ccf84d84c9d2882f6f2302a44b4f1e577babd6289892c36f3cffd"
+            ),
             f"{_TF}/accurate/tableformer_accurate.safetensors": FilePin(
                 212758388, "2a7d6c924b3cd12fb99a09280ca9c33a89c5d60b93253617d2e088c1a40374d9"
             ),
-            f"{_TF}/fast/tm_config.json": FilePin(7060),
+            f"{_TF}/fast/tm_config.json": FilePin(
+                7060, "dca6762508dddfae6d57d6cb4ef822c6000119dff0f3b6489db7413118c2622a"
+            ),
             f"{_TF}/fast/tableformer_fast.safetensors": FilePin(
                 145453276, "3119563aab5a7c96fda4d621119b63fd8806272b86c30936d15507616422f718"
             ),
@@ -140,6 +146,13 @@ def complete(directory: str | os.PathLike[str], mode: str) -> bool:
         return False
 
 
+def _unreadable(label: str, error: OSError | UnicodeDecodeError) -> str:
+    """A file that cannot be read is a problem with the directory, not a crash. A lack of memory is neither: it is raised."""
+    if isinstance(error, OSError) and error.errno == errno.ENOMEM:
+        raise error
+    return f"{label}: unreadable ({type(error).__name__})"
+
+
 def _expected_extras(model: ModelPin) -> set[str]:
     return {f"{model.folder}/{model.card}"}
 
@@ -162,19 +175,33 @@ def verify(directory: str | os.PathLike[str], *, hashes: bool = True) -> list[st
             if not path.is_file():
                 problems.append(f"{label}: missing")
                 continue
-            size = path.stat().st_size
-            if size != pin.size:
-                problems.append(f"{label}: size {size}, expected {pin.size}")
-            elif hashes and pin.sha256 is not None and (actual := _sha256(path)) != pin.sha256:
-                problems.append(f"{label}: sha256 {actual}, expected {pin.sha256}")
+            try:
+                size = path.stat().st_size
+                if size != pin.size:
+                    problems.append(f"{label}: size {size}, expected {pin.size}")
+                elif hashes and pin.sha256 is not None and (actual := _sha256(path)) != pin.sha256:
+                    problems.append(f"{label}: sha256 {actual}, expected {pin.sha256}")
+            except OSError as error:
+                problems.append(_unreadable(label, error))
     for name, expected in LICENCE_TEXTS.items():
         path = root / "LICENSES" / name
         if not path.is_file():
             problems.append(f"LICENSES/{name}: missing")
-        elif (actual := _sha256(path)) != expected:
-            problems.append(f"LICENSES/{name}: sha256 {actual}, expected {expected}")
-    if not (root / NOTICE).is_file():
+            continue
+        try:
+            if (actual := _sha256(path)) != expected:
+                problems.append(f"LICENSES/{name}: sha256 {actual}, expected {expected}")
+        except OSError as error:
+            problems.append(_unreadable(f"LICENSES/{name}", error))
+    notice = root / NOTICE
+    if not notice.is_file():
         problems.append(f"{NOTICE}: missing")
+    else:
+        try:
+            if notice.read_text() != notice_text():
+                problems.append(f"{NOTICE}: not the text bake writes")
+        except (OSError, UnicodeDecodeError) as error:
+            problems.append(_unreadable(NOTICE, error))
     for path in sorted(p for p in root.rglob("*") if p.is_file() or p.is_symlink()):
         relative = path.relative_to(root).as_posix()
         if relative not in allowed:
@@ -249,6 +276,11 @@ def bake(
     licences_dir = Path(licences) if licences is not None else Path(__file__).resolve().parent / "LICENSES"
     if epoch is None:
         epoch = int(os.environ.get("SOURCE_DATE_EPOCH") or 0)
+    # Before any download: a missing or altered licence text must not cost two model downloads.
+    for name, expected in LICENCE_TEXTS.items():
+        source = licences_dir / name
+        if not source.is_file() or _sha256(source) != expected:
+            raise RuntimeError(f"licence text {name} in {licences_dir} is missing or does not match its pin")
     token = _token()
     root.mkdir(parents=True, exist_ok=True)
     for model in DOCLING_PDF_MODELS:
@@ -256,11 +288,8 @@ def bake(
         _download(model, target, token)
         shutil.rmtree(target / ".cache", ignore_errors=True)
     (root / "LICENSES").mkdir(exist_ok=True)
-    for name, expected in LICENCE_TEXTS.items():
-        source = licences_dir / name
-        if not source.is_file() or _sha256(source) != expected:
-            raise RuntimeError(f"licence text {name} in {licences_dir} is missing or does not match its pin")
-        shutil.copyfile(source, root / "LICENSES" / name)
+    for name in LICENCE_TEXTS:
+        shutil.copyfile(licences_dir / name, root / "LICENSES" / name)
     (root / NOTICE).write_text(notice_text())
     problems = verify(root)
     if problems:
@@ -291,7 +320,9 @@ def cached_docling_models() -> list[str]:
 
 def _fill() -> int:
     directory = models_dir_setting() or DEFAULT_DIR
-    if not is_off(directory) and all(complete(directory, mode) for mode in TABLE_MODES):
+    if not is_off(directory) and all(complete(directory, mode) for mode in TABLE_MODES) and (
+        directory == DEFAULT_DIR or not verify(directory)  # the parser hashes a directory the operator named, so does this
+    ):
         for model in DOCLING_PDF_MODELS:
             print(f"{model.repo_id} (in the image)")  # noqa: T201 - CLI output
         return 0

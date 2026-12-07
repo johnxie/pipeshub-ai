@@ -185,10 +185,11 @@ installer says so and engine runs are refused.
   A directory you mount elsewhere is named by `PIPESHUB_DOCLING_MODELS_DIR`; `off` makes Docling read the Hugging
   Face cache as before, and `DOCLING_ARTIFACTS_PATH` (Docling's own setting) wins over both. Only an image built
   with `BUNDLE_DOCLING_MODELS=0`, or an install that sets `off`, needs the cache filled. On a connected host, with
-  the same image, this builds the parser's own converter and prints each model it now holds:
+  the same image, this (with `off`, so the image's copy is not used) builds the parser's own converter and prints each model it now holds:
 
   ```sh
-  docker compose -p pipeshub-ai run --rm --no-deps -w /app/python pipeshub-ai \
+  docker compose -p pipeshub-ai run --rm --no-deps -w /app/python \
+    -e PIPESHUB_DOCLING_MODELS_DIR=off pipeshub-ai \
     python -m app.modules.parsers.pdf.docling_models
   ```
 
