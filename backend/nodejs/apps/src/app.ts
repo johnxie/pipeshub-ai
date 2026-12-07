@@ -1383,6 +1383,7 @@ export class Application {
     return {
       entityManager: this.entityManagerContainer,
       auth: this.authServiceContainer,
+      oauthProvider: this.oauthProviderContainer,
       mcpServers: this.mcpServersContainer,
       skills: this.skillsContainer,
     };
