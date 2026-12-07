@@ -139,25 +139,29 @@ class TestARefIsCheckedLikeAnId:
 
 
 class TestAWholeRecordRead:
-    """A whole read is in reading order for a record up to about twice the mode's fetch size, and ranked by the
-    request beyond it; both say the record continues. The two records differ only in length: 30 and 40 blocks of
-    120 characters straddle 2 x the cpu fetch (about 4,300 characters)."""
+    """A whole read is in reading order for a record up to about twice the mode's whole-read size, and ranked by the
+    request beyond it; both say the record continues. The two records differ only in length (blocks of 120
+    characters), one on each side of 2 x the cpu whole-read size."""
 
     @staticmethod
     def _sizes() -> tuple[int, int]:
         from app.agents.actions.knowledge_graph.ops.fetch import WHOLE_IN_ORDER_FACTOR
-        from app.agents.agent_loop.private_turn import fetch_chars_within
+        from app.agents.agent_loop.private_turn import fetch_chars_within, whole_fetch_tokens
         from app.utils.record_block_selection import estimate_render_chars
 
-        near, far = _text_record("b", 30, 120), _text_record("b", 40, 120)
-        threshold = WHOLE_IN_ORDER_FACTOR * fetch_chars_within(STARTING_BUDGETS["cpu"].fetch_tokens, [near])
-        assert fetch_chars_within(STARTING_BUDGETS["cpu"].fetch_tokens, [near]) < estimate_render_chars(near) <= threshold
-        assert estimate_render_chars(far) > threshold
-        return 30, 40
+        def chars(blocks: int) -> int:
+            return estimate_render_chars(_text_record("b", blocks, 120))
+
+        read = fetch_chars_within(whole_fetch_tokens(STARTING_BUDGETS["cpu"]), [_text_record("b", 10, 120)])
+        threshold = WHOLE_IN_ORDER_FACTOR * read
+        near = next(n for n in range(10, 1_000) if chars(n) > read * 1.2)
+        far = next(n for n in range(near, 2_000) if chars(n) > threshold * 1.1)
+        assert read < chars(near) <= threshold < chars(far)
+        return near, far
 
     async def test_up_to_twice_the_fetch_size_mode_full_reads_in_order_and_says_the_record_continues(self) -> None:
         near, _ = self._sizes()
-        context = _private_context(retrieval_service=_hits("b", [25, 26]))
+        context = _private_context(retrieval_service=_hits("b", [near - 3, near - 2]))
         text = await _fetch(context, [_text_record("b", near, 120)], whole_record=True)
         shown = _shown(text, "b")
         assert shown == set(range(len(shown))) and 0 < len(shown) < near, "the opening blocks, in reading order"
@@ -168,22 +172,22 @@ class TestAWholeRecordRead:
 
     async def test_past_twice_the_fetch_size_mode_full_reads_what_matches_and_says_the_record_continues(self) -> None:
         _, far = self._sizes()
-        context = _private_context(retrieval_service=_hits("b", [35, 36]))
+        context = _private_context(retrieval_service=_hits("b", [far - 5, far - 4]))
         text = await _fetch(context, [_text_record("b", far, 120)], whole_record=True)
         shown = _shown(text, "b")
-        assert {35, 36} <= shown and 0 not in shown, "the request's hits, not the opening"
+        assert {far - 5, far - 4} <= shown and 0 not in shown, "the request's hits, not the opening"
         [(count, total)] = _CONTINUES.findall(text)
         assert int(count) == len(shown) and int(total) == far
         assert context.tool_state[PARTIAL_READ_STATE_KEY] is True
 
     async def test_a_request_judged_whole_document_reads_the_same_way(self) -> None:
         near, far = self._sizes()
-        context = _private_context(retrieval_service=_hits("b", [25]), needs_whole_document=True)
+        context = _private_context(retrieval_service=_hits("b", [near - 3]), needs_whole_document=True)
         text = await _fetch(context, [_text_record("b", near, 120)])
         assert _CONTINUES.search(text) and 0 in _shown(text, "b")
-        context = _private_context(retrieval_service=_hits("b", [35]), needs_whole_document=True)
+        context = _private_context(retrieval_service=_hits("b", [far - 5]), needs_whole_document=True)
         text = await _fetch(context, [_text_record("b", far, 120)])
-        assert _CONTINUES.search(text) and 35 in _shown(text, "b") and 0 not in _shown(text, "b")
+        assert _CONTINUES.search(text) and far - 5 in _shown(text, "b") and 0 not in _shown(text, "b")
 
     async def test_cloud_reads_a_whole_document_request_in_order_at_any_size(self) -> None:
         context = _context(retrieval_service=_hits("b", [350]), needs_whole_document=True)

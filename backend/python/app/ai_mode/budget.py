@@ -81,6 +81,10 @@ STARTING_BUDGETS: Final[dict[str, EndpointBudget]] = {
     "cpu": EndpointBudget(
         max_prompt_tokens=4_000, evidence_tokens=1_200, history_tokens=1_200, max_output_tokens=500,
         call_timeout_s=90.0, history_low_tokens=400, first_stage_k=50, fetch_tokens=600, thinking_tokens=256,
+        # A whole-record read's own size: what it shows of a long list grew from 600 to 1,800 tokens and no further
+        # (the prompt's low-water room holds about 1,600 rendered on a first turn), at about 4 s more prefill on a
+        # dedicated box (170 tokens a second).
+        full_fetch_tokens=1_800,
         # The model's first word takes about 7.8 s p95 on a dedicated box at one request and the search's other stages
         # under 0.5 s; the rerank gets at most 2.5 s, so a busy host keeps its reranked order at the cost of the 10 s.
         rerank_timeout_s=2.5,

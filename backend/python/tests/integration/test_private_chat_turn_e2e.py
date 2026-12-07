@@ -310,10 +310,10 @@ class TestBlockCitations:
         assert "blockIndex=13" in live
 
 
-# A record the prefetch showed two passages of; a list question needs all of it. Longer than one cpu fetch, within
-# twice it, so a whole read is in reading order (`fetch.WHOLE_IN_ORDER_FACTOR`).
+# A record the prefetch showed two passages of; a list question needs all of it. Longer than one cpu whole read,
+# within twice it, so the read is in reading order (`fetch.WHOLE_IN_ORDER_FACTOR`).
 _PLAN = {"id": "rec-plan-0009", "record_name": "Management Action Plan", "origin": "UPLOAD"}
-_PLAN_ITEMS = [f"Action {i}: item {i} of the plan, owned by owner {i}. " + "Detail of the action. " * 4 for i in range(25)]
+_PLAN_ITEMS = [f"Action {i}: item {i} of the plan, owned by owner {i}. " + "Detail of the action. " * 4 for i in range(70)]
 
 
 def _plan_url(index: int) -> str:
