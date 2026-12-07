@@ -30,6 +30,9 @@ MESSAGE_BUDGET_STATE_KEY: Final = "private_message_budget"
 HISTORY_TOKENS_STATE_KEY: Final = "private_history_tokens"
 # Set when a fetch meant to read a whole record stopped before its end: the answer then covers only part of it.
 PARTIAL_READ_STATE_KEY: Final = "private_partial_read"
+# Set when a request that needs whole documents was shown only parts of them: an answer given without a fetch then
+# covers only part.
+PARTIAL_EVIDENCE_STATE_KEY: Final = "private_partial_evidence"
 
 
 def turn_profile(context: AgentContext | Any) -> ChatProfile:  # noqa: ANN401 - an AgentContext or a stand-in
@@ -169,11 +172,19 @@ _SAYS_PARTIAL_RE: Final = re.compile(
 )
 
 
-def with_partial_note(context: AgentContext | Any, text: str) -> str:  # noqa: ANN401
-    """``text``, with a fixed note when a whole-record read of this turn stopped short and the answer does not say
-    it covers only part of the record. Unchanged outside a Private mode."""
+def answered_from_part(context: AgentContext | Any) -> bool:  # noqa: ANN401
+    """Whether this turn's answer rests on part of a document it needed whole: a whole-record read stopped short, or
+    the request needed whole documents, was shown parts of them and read nothing more."""
     state = getattr(context, "tool_state", None) or {}
-    if not text.strip() or not turn_profile(context).private or not state.get(PARTIAL_READ_STATE_KEY):
+    if state.get(PARTIAL_READ_STATE_KEY):
+        return True
+    return bool(state.get(PARTIAL_EVIDENCE_STATE_KEY)) and not state.get(FETCH_SPENT_STATE_KEY)
+
+
+def with_partial_note(context: AgentContext | Any, text: str) -> str:  # noqa: ANN401
+    """``text``, with a fixed note when it rests on part of a document it needed whole (`answered_from_part`) and
+    does not say so. Unchanged outside a Private mode."""
+    if not text.strip() or not turn_profile(context).private or not answered_from_part(context):
         return text
     if _SAYS_PARTIAL_RE.search(text):
         return text
@@ -206,7 +217,7 @@ async def seed_private_history(agent: Agent, context: AgentContext, profile: Cha
 
 __all__ = [
     "FETCH_SPENT_STATE_KEY", "HISTORY_TOKENS_STATE_KEY", "MESSAGE_BUDGET_STATE_KEY", "PARTIAL_ANSWER_NOTE",
-    "PARTIAL_READ_STATE_KEY", "PROFILE_STATE_KEY", "SHOWN_STATE_KEY",
-    "evidence_share", "fetch_chars_within", "fetch_tokens_left", "note_fetch_spent", "private_stream_text",
+    "PARTIAL_EVIDENCE_STATE_KEY", "PARTIAL_READ_STATE_KEY", "PROFILE_STATE_KEY", "SHOWN_STATE_KEY",
+    "answered_from_part", "evidence_share", "fetch_chars_within", "fetch_tokens_left", "note_fetch_spent", "private_stream_text",
     "record_ids_for_refs", "seed_private_history", "shown_record_ids", "turn_profile", "with_partial_note",
 ]

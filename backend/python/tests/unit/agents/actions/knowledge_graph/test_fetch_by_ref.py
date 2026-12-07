@@ -12,7 +12,9 @@ import pytest
 
 from app.agents.actions.knowledge_graph.ops.fetch import execute_fetch_record
 from app.agents.agent_loop.private_turn import (
+    FETCH_SPENT_STATE_KEY,
     PARTIAL_ANSWER_NOTE,
+    PARTIAL_EVIDENCE_STATE_KEY,
     PARTIAL_READ_STATE_KEY,
     PROFILE_STATE_KEY,
     record_ids_for_refs,
@@ -192,6 +194,14 @@ class TestTheAnswerSaysItIsPartial:
     ])
     def test_an_answer_that_says_so_is_left_alone(self, answer: str) -> None:
         assert with_partial_note(self._context(), answer) == answer
+
+    def test_a_whole_document_request_answered_from_parts_without_a_fetch_gets_the_note(self) -> None:
+        context = self._context(partial=False)
+        context.tool_state[PARTIAL_EVIDENCE_STATE_KEY] = True
+        assert with_partial_note(context, "A, B.") == f"A, B.\n\n{PARTIAL_ANSWER_NOTE}"
+        # A fetch that read on decides instead: whole, no note; cut short, PARTIAL_READ_STATE_KEY.
+        context.tool_state[FETCH_SPENT_STATE_KEY] = 120
+        assert with_partial_note(context, "A, B.") == "A, B."
 
     def test_nothing_is_added_without_a_cut_read_or_in_cloud(self) -> None:
         assert with_partial_note(self._context(partial=False), "A, B.") == "A, B."

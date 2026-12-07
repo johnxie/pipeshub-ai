@@ -383,6 +383,78 @@ class TestFetchByRef:
         assert answer.rstrip().endswith(PARTIAL_ANSWER_NOTE)
 
 
+    async def test_a_list_request_answered_from_parts_is_told_to_fetch_and_its_answer_says_it_is_partial(self) -> None:
+        from app.agents.agent_loop.private_turn import PARTIAL_ANSWER_NOTE
+        from app.agents.chat_modes.setup import WHOLE_DOCUMENT_HINT
+
+        model = _Model()
+        events = await _turn({"query": "List all actions in the management action plan, each with its owner.",
+                              "chatMode": "internal_search"}, model, prefetch=_plan_prefetch)
+        assert _humans(model.calls[0])[-1].endswith(WHOLE_DOCUMENT_HINT)
+        assert len(model.calls) == 1, "the model answered without a fetch"
+        assert events["RUN_FINISHED"][0]["result"]["answer"].rstrip().endswith(PARTIAL_ANSWER_NOTE)
+
+    async def test_an_ordinary_question_gets_no_hint_and_no_note(self) -> None:
+        from app.agents.agent_loop.private_turn import PARTIAL_ANSWER_NOTE
+        from app.agents.chat_modes.setup import WHOLE_DOCUMENT_HINT
+
+        model = _Model()
+        events = await _turn({"query": "Who owns action 7?", "chatMode": "internal_search"}, model,
+                             prefetch=_plan_prefetch)
+        assert WHOLE_DOCUMENT_HINT not in _humans(model.calls[0])[-1]
+        assert PARTIAL_ANSWER_NOTE not in events["RUN_FINISHED"][0]["result"]["answer"]
+
+    async def test_a_list_request_shown_the_whole_document_gets_no_hint_and_no_note(self) -> None:
+        from app.agents.agent_loop.private_turn import PARTIAL_ANSWER_NOTE
+        from app.agents.chat_modes.setup import WHOLE_DOCUMENT_HINT
+
+        async def whole(**kwargs: Any) -> PrefetchResult:  # noqa: ANN401
+            result = await _plan_prefetch(**kwargs)
+            blocks = result.virtual_record_id_to_result["vr-plan"]["block_containers"]["blocks"]
+            blocks[:] = [b for b in blocks if b["index"] in (7, 31)]
+            return result
+
+        model = _Model()
+        events = await _turn({"query": "List all actions in the management action plan, each with its owner.",
+                              "chatMode": "internal_search"}, model, prefetch=whole)
+        assert WHOLE_DOCUMENT_HINT not in _humans(model.calls[0])[-1]
+        assert PARTIAL_ANSWER_NOTE not in events["RUN_FINISHED"][0]["result"]["answer"]
+
+
+# Long-set questions that got no evidence in cpu mode: a recap word beside a title's year read as a period, and the
+# timeline tool the search was skipped for is not one of the mode's tools.
+_NO_EVIDENCE_QUERIES = [
+    "In VBI's annual report FY2026, how did headcount change during 2026, and what was voluntary attrition for the year?",
+    "Summarize the VBI Group Policy Manual 2027.",
+    "Summarize the internal audit report IA-2026-07 on Project Tidewatch.",
+    "Summarize the long-term supply agreement SA-2027-004 between VBI and Ostrava Photonics.",
+    "Summarize the board pack for VBI's board meeting of 10 December 2026.",
+]
+
+
+class TestEveryCpuTurnGetsEvidence:
+    @pytest.fixture(autouse=True)
+    def _timeline_on(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("TIMELINE_SUMMARIES", raising=False)
+
+    @pytest.mark.parametrize("query", _NO_EVIDENCE_QUERIES)
+    async def test_the_question_is_searched_and_answered_from_passages(self, query: str) -> None:
+        model = _Model()
+        await _turn({"query": query, "chatMode": "internal_search"}, model)
+        assert "<doc id=" in _humans(model.calls[0])[-1]
+
+    async def test_cloud_still_hands_a_period_recap_to_the_timeline(self) -> None:
+        searched: list[str] = []
+
+        async def recording(**kwargs: Any) -> Any:  # noqa: ANN401
+            searched.append(kwargs.get("query") or "")
+            return await fx.fake_prefetch(**kwargs)
+
+        await _turn({"query": "Summarize what happened in December 2026", "chatMode": "internal_search"}, _Model(),
+                    config=_ConfigWithoutMode(), prefetch=recording)
+        assert searched == []
+
+
 class TestConversationBinding:
     @pytest.mark.parametrize("config", [_CpuConfig, _ConfigWithoutMode], ids=["cpu", "cloud"])
     async def test_every_model_call_carries_the_conversation(self, config: type) -> None:

@@ -58,7 +58,7 @@ from app.agents.chat_modes.prefetch import (
     search_failure_constraint,
     search_incomplete_constraint,
 )
-from app.agents.chat_modes.private_mode import CLOUD_PROFILE, ChatProfile
+from app.agents.chat_modes.private_mode import CLOUD_PROFILE, FETCH_TOOL, ChatProfile
 from app.core.org_context import current_org_id, spawn_in_request
 from app.harness.knowledge.caller import caller_user_id_of
 from app.modules.agents.context.named_sources import (
@@ -495,7 +495,7 @@ def start_prefetch(
     query_info = setup.query_info
     # A question over a span of time is answered period by period by the timeline search, so an
     # upfront search for it would only crowd the context (main #4296).
-    if not policy.prefetch_retrieval or timeline_replaces_prefetch(query_info.get("query")):
+    if not policy.prefetch_retrieval or timeline_replaces_prefetch(query_info.get("query"), turn_profile(context).tools):
         return None
     # Shared with `retrieval.py`/`citations.py`'s tool-result image
     # collection so the 50-image cap is enforced across the whole
@@ -742,13 +742,35 @@ def contextual_query(query: str, previous_conversations: list[dict[str, Any]] | 
     return f"{query}\n{' '.join(named) or previous}"
 
 
+# After the evidence of a request that needs whole documents: fixed text, so the turn's message differs only by it.
+WHOLE_DOCUMENT_HINT = (
+    "[These passages are only parts of their documents. To list every item or summarize a document, first call "
+    f'{FETCH_TOOL} with that document\'s id and mode "full".]'
+)
+
+
+def _shows_part(context: AgentContext, passages: list[ShownPassage], mapper: CitationRefMapper) -> bool:
+    """Whether the passages shown leave out blocks of a record they come from (`analyze_coverage`); a record whose
+    blocks are not known counts as whole, so no note is added on a guess."""
+    from app.modules.agents.record_escalation import analyze_coverage
+
+    urls = {mapper.ref_to_url.get(p.ref) for p in passages}
+    shown = [u for u in context.tool_state.get("final_results") or () if u.get("block_web_url") in urls]
+    coverage = analyze_coverage(shown, context.tool_state.get("virtual_record_id_to_result") or {})
+    return any(held < total for held, total in coverage.values())
+
+
 def _apply_private_prefetch(
     context: AgentContext, goal: Goal, prefetch_result: PrefetchResult | None, *, log: logging.Logger,
 ) -> None:
     """A Private-mode prefetch: the passages go into the person's message, within the evidence budget, each under
     its citation id (`evidence.passages_from_units`), so the system prompt stays the same bytes every turn. Their
     ids are the only ones the answer may cite. A search that failed or was cut says so in the same message."""
-    from app.agents.agent_loop.private_turn import SHOWN_STATE_KEY, evidence_share
+    from app.agents.agent_loop.private_turn import (
+        PARTIAL_EVIDENCE_STATE_KEY,
+        SHOWN_STATE_KEY,
+        evidence_share,
+    )
     from app.modules.agents.qna.chat_state import remember_shown_results
 
     notes: list[str] = []
@@ -759,6 +781,7 @@ def _apply_private_prefetch(
     elif prefetch_result is not None and prefetch_result.incomplete_notice:
         notes.append(search_incomplete_constraint(prefetch_result.incomplete_notice, can_search=True))
     passages: list[ShownPassage] = []
+    mapper = CitationRefMapper()
     if prefetch_result is not None and not prefetch_result.is_empty:
         mapper = context.tool_state.get("citation_ref_mapper") or prefetch_result.citation_ref_mapper
         passages = passages_from_units(
@@ -780,7 +803,12 @@ def _apply_private_prefetch(
             context.tool_state, prefetch_result.ranked_results, prefetch_result.virtual_record_id_to_result,
         )
     context.tool_state[SHOWN_STATE_KEY] = passages
-    shown = "\n\n".join(part for part in ("\n".join(n.strip() for n in notes), evidence_text(passages)) if part)
+    hint = ""
+    if passages and context.needs_whole_document and _shows_part(context, passages, mapper):
+        # A list or summary request shown only parts of its documents: the passages read like an answer and are not.
+        context.tool_state[PARTIAL_EVIDENCE_STATE_KEY] = True
+        hint = WHOLE_DOCUMENT_HINT
+    shown = "\n\n".join(part for part in ("\n".join(n.strip() for n in notes), evidence_text(passages), hint) if part)
     if shown:
         goal.attachment_text = f"{goal.attachment_text}\n\n{shown}" if goal.attachment_text else shown
     log.debug("prefetch.private passages=%d", len(passages))

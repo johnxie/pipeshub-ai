@@ -14,7 +14,9 @@ from app.agents.agent_loop.period_summary import (
     PERIOD_SUMMARY_SECTION,
     asks_for_period_summary,
     period_summary_hint,
+    timeline_replaces_prefetch,
 )
+from app.agents.chat_modes.private_mode import PROFILE_TOOLS
 
 ABOUT_A_SPAN = [
     "Between March and May 2026, what problems came up with the Slack bot, and what was decided about each?",
@@ -46,6 +48,12 @@ ABOUT_A_SPAN = [
     "Since May 31st, what was decided?",
     "Since 2026-03-01, what was decided?",
     "What was decided over the summer?",
+    "Recap 2026",
+    "Catch me up on 2026",
+    "Give me a summary of December 2026",
+    "What happened in 2026-Q3?",
+    "What problems came up mid-2026?",
+    "Summarize Q3-2026",
 ]
 
 NOT_ABOUT_A_SPAN = [
@@ -68,6 +76,11 @@ NOT_ABOUT_A_SPAN = [
     "Who moved from March 1 to Jane?",
     "What changed between March and the fallback?",
     "What problems came up with the export, and what was decided?",
+    # A year or date that names a document, not a period: a title, an identifier, the date of one meeting.
+    "Summarize the VBI Group Policy Manual 2027.",
+    "Summarize the internal audit report IA-2026-07 on Project Tidewatch.",
+    "Summarize the long-term supply agreement SA-2027-004 between VBI and Ostrava Photonics.",
+    "Summarize the board pack for VBI's board meeting of 10 December 2026.",
     "",
     "   ",
 ]
@@ -145,3 +158,27 @@ async def test_no_scope_still_runs_the_rest_of_the_chain() -> None:
     next_fn = AsyncMock()
     await middleware(SimpleNamespace(scope=None), next_fn)
     next_fn.assert_awaited_once()
+
+
+class TestTheTimelineReplacesThePrefetchOnlyWhereItCanBeCalled:
+    """A span question skipped the upfront search for the timeline tool even where the turn's tools left it out
+    (Private CPU grants search and fetch only): the turn then answered from nothing."""
+
+    SPAN = "In the annual report, how did headcount change during 2026, and what was attrition for the year?"
+
+    @pytest.fixture(autouse=True)
+    def _on(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("TIMELINE_SUMMARIES", raising=False)
+
+    def test_a_tool_set_without_the_timeline_keeps_the_search(self) -> None:
+        assert asks_for_period_summary(self.SPAN)
+        assert not timeline_replaces_prefetch(self.SPAN, PROFILE_TOOLS["compact"])
+
+    def test_a_tool_set_with_the_timeline_hands_the_question_to_it(self) -> None:
+        assert TIMELINE_TOOL_NAME in PROFILE_TOOLS["compact_plus"]
+        assert timeline_replaces_prefetch(self.SPAN, PROFILE_TOOLS["compact_plus"])
+
+    def test_the_turns_own_grant_is_as_before(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        assert timeline_replaces_prefetch(self.SPAN)
+        monkeypatch.setenv("TIMELINE_SUMMARIES", "off")
+        assert not timeline_replaces_prefetch(self.SPAN)
