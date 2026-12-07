@@ -37,6 +37,7 @@ from tests.unit.agents.actions.knowledge_graph.test_fetch_sizing import (
 )
 
 _FRONTEND = "https://app.test"
+CPU_FETCH = STARTING_BUDGETS["cpu"].fetch_tokens
 _CONTINUES = re.compile(r"\[record continues; (\d+) of (\d+) sections shown\]")
 _SHOWING = re.compile(r"\[showing (\d+) of (\d+) sections\]")
 
@@ -305,3 +306,83 @@ class TestTheToolsModeArgument:
     async def test_cloud_refuses_mode_as_before(self, profile: Any) -> None:  # noqa: ANN401
         output, sent = await self._requests(self._tool(profile), record_ids=["r1"], mode="full")
         assert not output.success and "Unexpected argument(s): mode" in output.error and not sent
+
+
+class TestAWholeReadsRoom:
+    """A whole-record read may use up to `full_fetch_tokens`, within what the prompt cap leaves after the system
+    prompt and tools (the message budget), the history and the request and evidence placed; an ordinary read keeps
+    `fetch_tokens`. A turn that needs whole documents shrinks its evidence for it, never its history."""
+
+    @staticmethod
+    def _context(full: int, *, room: int | None = 3_200, history: int = 0, placed: int = 0, whole: bool = False) -> Any:  # noqa: ANN401
+        from dataclasses import replace
+
+        from app.agents.agent_loop.private_turn import (
+            HISTORY_TOKENS_STATE_KEY,
+            MESSAGE_BUDGET_STATE_KEY,
+            PLACED_TOKENS_STATE_KEY,
+        )
+        from app.agents.chat_modes.private_mode import ChatProfile
+
+        cpu = _cpu()
+        context = _context(needs_whole_document=whole)
+        context.tool_state[PROFILE_STATE_KEY] = ChatProfile(cpu.resolved, replace(cpu.budget, full_fetch_tokens=full))
+        context.tool_state[MESSAGE_BUDGET_STATE_KEY] = room
+        context.tool_state[HISTORY_TOKENS_STATE_KEY] = history
+        context.tool_state[PLACED_TOKENS_STATE_KEY] = placed
+        return context
+
+    def test_a_whole_read_gets_its_own_size_and_an_ordinary_read_keeps_the_fetch_size(self) -> None:
+        from app.agents.agent_loop.private_turn import fetch_tokens_left
+
+        context = self._context(2_400, room=4_000, placed=300)
+        # 70 % of 4,000 (the low-water mark a tool result must fit under) - 300 placed - 64 framing > 2,400.
+        assert fetch_tokens_left(context, whole=True) == 2_400
+        assert fetch_tokens_left(context) == CPU_FETCH
+
+    def test_a_whole_read_takes_only_what_the_prompt_leaves(self) -> None:
+        from app.agents.agent_loop.private_turn import (
+            FETCH_SPENT_STATE_KEY,
+            fetch_tokens_left,
+        )
+
+        context = self._context(2_400, history=500, placed=500)
+        # 70 % of 3,200 (the low-water mark) - 500 history - 500 placed - 64 framing.
+        assert fetch_tokens_left(context, whole=True) == 1_176
+        context.tool_state[FETCH_SPENT_STATE_KEY] = 100
+        assert fetch_tokens_left(context, whole=True) == 1_076
+
+    def test_it_never_drops_below_the_ordinary_reserve(self) -> None:
+        from app.agents.agent_loop.private_turn import fetch_tokens_left
+
+        context = self._context(2_400, history=1_200, placed=2_000)
+        assert fetch_tokens_left(context, whole=True) == CPU_FETCH
+
+    def test_a_whole_document_turn_shrinks_its_evidence_and_never_its_history(self) -> None:
+        from app.agents.agent_loop.private_turn import WHOLE_TURN_EVIDENCE_FLOOR_TOKENS, evidence_share
+
+        request = "List every obligation in the register."
+        ordinary = evidence_share(self._context(2_400, history=1_200), request)
+        whole = evidence_share(self._context(2_400, history=1_200, whole=True), request)
+        assert ordinary == 1_200  # CPU evidence budget: there is room for it and the ordinary reserve
+        # 3,200 - 1,200 history - the request - 2,400 reserve - 64 framing leaves nothing: the evidence keeps its floor.
+        assert whole == WHOLE_TURN_EVIDENCE_FLOOR_TOKENS
+        assert WHOLE_TURN_EVIDENCE_FLOOR_TOKENS < evidence_share(self._context(2_400, whole=True), request) < ordinary
+        # Never more than an ordinary turn's share, floor or not.
+        assert evidence_share(self._context(2_400, history=2_400, whole=True), request) == evidence_share(
+            self._context(2_400, history=2_400), request)
+
+    def test_without_a_message_budget_the_whole_size_alone_bounds_it(self) -> None:
+        from app.agents.agent_loop.private_turn import fetch_tokens_left
+
+        assert fetch_tokens_left(self._context(1_800, room=None), whole=True) == 1_800
+
+    async def test_the_fetch_renders_within_the_whole_size(self) -> None:
+        from app.ai_mode.tokens import estimate_tokens
+
+        context = self._context(1_800, placed=200)
+        context.retrieval_service = _hits("b", [5])
+        text = await _fetch(context, [_text_record("b", 400, 400)], whole_record=True)
+        assert CPU_FETCH < estimate_tokens(text) <= 1_800
+        ordinary = await _fetch(self._context(1_800, placed=200), [_text_record("b", 400, 400)])
+        assert estimate_tokens(ordinary) <= CPU_FETCH

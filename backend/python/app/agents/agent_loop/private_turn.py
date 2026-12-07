@@ -16,6 +16,7 @@ from app.agents.chat_modes.private_mode import CLOUD_PROFILE, ChatProfile
 if TYPE_CHECKING:
     from app.agent_loop_lib.agent import Agent
     from app.agents.agent_loop.context import AgentContext
+    from app.ai_mode.budget import EndpointBudget
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,8 @@ FETCH_SPENT_STATE_KEY: Final = "private_fetch_spent"
 # of the earlier turns replayed into it.
 MESSAGE_BUDGET_STATE_KEY: Final = "private_message_budget"
 HISTORY_TOKENS_STATE_KEY: Final = "private_history_tokens"
+# Tokens of this turn's user message as placed: the request, the evidence and its notes.
+PLACED_TOKENS_STATE_KEY: Final = "private_placed_tokens"
 # Set when a fetch meant to read a whole record stopped before its end: the answer then covers only part of it.
 PARTIAL_READ_STATE_KEY: Final = "private_partial_read"
 # Set when a request that needs whole documents was shown only parts of them: an answer given without a fetch then
@@ -39,6 +42,14 @@ def turn_profile(context: AgentContext | Any) -> ChatProfile:  # noqa: ANN401 - 
     state = getattr(context, "tool_state", None) or {}
     profile = state.get(PROFILE_STATE_KEY) if isinstance(state, dict) else None
     return profile if isinstance(profile, ChatProfile) else CLOUD_PROFILE
+
+
+def fixed_tool_turn(context: AgentContext | Any) -> bool:  # noqa: ANN401
+    """Whether this turn runs a Private profile that fixes its tool set (compact, compact_plus): the only turns that
+    take a fetch by citation id, a whole-record mode, the whole-document hint and the partial-answer note. Cloud and
+    a Private mode on the standard profile (gpu_large) run exactly as before."""
+    profile = turn_profile(context)
+    return profile.private and profile.tools is not None
 
 
 def shown_record_ids(context: AgentContext | Any) -> frozenset[str]:  # noqa: ANN401
@@ -62,8 +73,8 @@ def record_ids_for_refs(context: AgentContext | Any, ids: list[str]) -> tuple[li
     """The fetch's ids with each citation id (``refN``) of this turn's evidence turned into its record's id, and the
     citation ids that name nothing this turn showed. A ref resolves only through a passage this turn retrieved for
     this asker (``final_results``), never through the mapper alone, which may hold an earlier turn's ids. Outside a
-    Private mode the ids are returned as they are."""
-    if not turn_profile(context).private or not any(_REF_RE.fullmatch(i.strip()) for i in ids):
+    fixed-tool Private turn (`fixed_tool_turn`) the ids are returned as they are."""
+    if not fixed_tool_turn(context) or not any(_REF_RE.fullmatch(i.strip()) for i in ids):
         return ids, []
     state = getattr(context, "tool_state", None) or {}
     mapper = state.get("citation_ref_mapper")
@@ -85,26 +96,55 @@ def record_ids_for_refs(context: AgentContext | Any, ids: list[str]) -> tuple[li
     return resolved, refused
 
 
-def fetch_tokens_left(context: AgentContext | Any) -> int | None:  # noqa: ANN401
-    """How many tokens one fetch_record result may use now: what is left of the turn's fetch reserve, which the
-    prefetched evidence never uses (`evidence_share` keeps it free). None outside a Private mode or without one."""
+def whole_fetch_tokens(budget: EndpointBudget) -> int | None:
+    """The most one whole-record read may use: ``full_fetch_tokens``, never less than an ordinary fetch."""
+    if budget.fetch_tokens is None:
+        return None
+    return max(budget.full_fetch_tokens or 0, budget.fetch_tokens)
+
+
+def fetch_tokens_left(context: AgentContext | Any, *, whole: bool = False) -> int | None:  # noqa: ANN401
+    """How many tokens one fetch_record result may use now. An ordinary read: what is left of the turn's fetch
+    reserve, which the prefetched evidence never uses (`evidence_share` keeps it free). A whole-record read: up to
+    `whole_fetch_tokens`, within what the low-water mark of the messages' budget (the prompt cap less the system
+    prompt and tools) leaves after the history, the request and evidence placed, and earlier fetches; never less than
+    the ordinary reserve. None outside a Private mode or without one."""
     profile = turn_profile(context)
     budget = profile.budget
     if not profile.private or budget.fetch_tokens is None:
         return None
     state = getattr(context, "tool_state", None) or {}
-    return max(0, budget.fetch_tokens - int(state.get(FETCH_SPENT_STATE_KEY) or 0))
+    spent = int(state.get(FETCH_SPENT_STATE_KEY) or 0)
+    reserve = max(0, budget.fetch_tokens - spent)
+    if not whole:
+        return reserve
+    left = (whole_fetch_tokens(budget) or 0) - spent
+    room = state.get(MESSAGE_BUDGET_STATE_KEY)
+    if room is not None:
+        from app.agent_loop_lib.context.watermark import LOW_WATER_FRACTION
+
+        # A tool result is cut to fit beside the kept messages under the context's low-water mark
+        # (`budget_reduction._fitting_caps`), not the whole budget: sized past it, the read would lose its tail, the
+        # "record continues" line with it.
+        kept = int(int(room) * (1 - LOW_WATER_FRACTION))
+        placed = int(state.get(HISTORY_TOKENS_STATE_KEY) or 0) + int(state.get(PLACED_TOKENS_STATE_KEY) or 0)
+        left = min(left, kept - placed - _TURN_FRAMING_TOKENS - spent)
+    return max(reserve, left, 0)
 
 
 # Room for what the turn adds around the evidence and a fetch: the tool call, the message framing, the salt line.
 _TURN_FRAMING_TOKENS: Final = 64
+# The least evidence a turn that needs whole documents keeps when its whole-record read would take the rest: a few
+# passages, so the model sees which document to read and has its id.
+WHOLE_TURN_EVIDENCE_FLOOR_TOKENS: Final = 300
 
 
 def evidence_share(context: AgentContext | Any, request_text: str) -> int | None:  # noqa: ANN401
     """Tokens this turn's prefetched evidence may use: the mode's evidence budget, made smaller when the messages'
     budget (the prompt cap less the system prompt and tools) cannot hold the replayed history, this request, the
-    evidence and the fetch reserve. Evidence is what gives way, never history or the fetch reserve, and a smaller
-    share is logged."""
+    evidence and the fetch reserve. A turn that needs whole documents reserves a whole-record read
+    (`whole_fetch_tokens`) in place of an ordinary fetch. Evidence is what gives way, never history or the fetch
+    reserve, and a smaller share is logged."""
     budget = turn_profile(context).budget
     state = getattr(context, "tool_state", None) or {}
     room = state.get(MESSAGE_BUDGET_STATE_KEY)
@@ -114,8 +154,13 @@ def evidence_share(context: AgentContext | Any, request_text: str) -> int | None
 
     history = int(state.get(HISTORY_TOKENS_STATE_KEY) or 0)
     request = estimate_tokens(request_text)
+    free = room - history - request - _TURN_FRAMING_TOKENS
     reserve = budget.fetch_tokens or 0
-    share = max(0, min(budget.evidence_tokens, room - history - request - reserve - _TURN_FRAMING_TOKENS))
+    share = max(0, min(budget.evidence_tokens, free - reserve))
+    if getattr(context, "needs_whole_document", False):
+        # The whole read takes the room, but the evidence keeps enough to show which document to read (its ref).
+        reserve = whole_fetch_tokens(budget) or reserve
+        share = min(share, max(free - reserve, WHOLE_TURN_EVIDENCE_FLOOR_TOKENS, 0))
     if share < budget.evidence_tokens:
         logger.info("evidence.shrunk_for_prompt", extra={
             "evidence_tokens": budget.evidence_tokens, "share_tokens": share, "message_budget_tokens": room,
@@ -217,7 +262,8 @@ async def seed_private_history(agent: Agent, context: AgentContext, profile: Cha
 
 __all__ = [
     "FETCH_SPENT_STATE_KEY", "HISTORY_TOKENS_STATE_KEY", "MESSAGE_BUDGET_STATE_KEY", "PARTIAL_ANSWER_NOTE",
-    "PARTIAL_EVIDENCE_STATE_KEY", "PARTIAL_READ_STATE_KEY", "PROFILE_STATE_KEY", "SHOWN_STATE_KEY",
+    "PARTIAL_EVIDENCE_STATE_KEY", "PARTIAL_READ_STATE_KEY", "PLACED_TOKENS_STATE_KEY", "PROFILE_STATE_KEY",
+    "SHOWN_STATE_KEY",
     "answered_from_part", "evidence_share", "fetch_chars_within", "fetch_tokens_left", "note_fetch_spent", "private_stream_text",
-    "record_ids_for_refs", "seed_private_history", "shown_record_ids", "turn_profile", "with_partial_note",
+    "record_ids_for_refs", "seed_private_history", "shown_record_ids", "turn_profile", "whole_fetch_tokens", "with_partial_note",
 ]

@@ -768,9 +768,12 @@ def _apply_private_prefetch(
     ids are the only ones the answer may cite. A search that failed or was cut says so in the same message."""
     from app.agents.agent_loop.private_turn import (
         PARTIAL_EVIDENCE_STATE_KEY,
+        PLACED_TOKENS_STATE_KEY,
         SHOWN_STATE_KEY,
         evidence_share,
+        fixed_tool_turn,
     )
+    from app.ai_mode.tokens import estimate_tokens
     from app.modules.agents.qna.chat_state import remember_shown_results
 
     notes: list[str] = []
@@ -804,11 +807,14 @@ def _apply_private_prefetch(
         )
     context.tool_state[SHOWN_STATE_KEY] = passages
     hint = ""
-    if passages and context.needs_whole_document and _shows_part(context, passages, mapper):
+    fixed_tools = fixed_tool_turn(context)
+    if fixed_tools and passages and context.needs_whole_document and _shows_part(context, passages, mapper):
         # A list or summary request shown only parts of its documents: the passages read like an answer and are not.
         context.tool_state[PARTIAL_EVIDENCE_STATE_KEY] = True
         hint = WHOLE_DOCUMENT_HINT
     shown = "\n\n".join(part for part in ("\n".join(n.strip() for n in notes), evidence_text(passages), hint) if part)
+    if fixed_tools:
+        context.tool_state[PLACED_TOKENS_STATE_KEY] = estimate_tokens(goal.request_text()) + estimate_tokens(shown)
     if shown:
         goal.attachment_text = f"{goal.attachment_text}\n\n{shown}" if goal.attachment_text else shown
     log.debug("prefetch.private passages=%d", len(passages))

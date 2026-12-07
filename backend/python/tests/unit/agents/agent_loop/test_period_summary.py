@@ -76,11 +76,6 @@ NOT_ABOUT_A_SPAN = [
     "Who moved from March 1 to Jane?",
     "What changed between March and the fallback?",
     "What problems came up with the export, and what was decided?",
-    # A year or date that names a document, not a period: a title, an identifier, the date of one meeting.
-    "Summarize the VBI Group Policy Manual 2027.",
-    "Summarize the internal audit report IA-2026-07 on Project Tidewatch.",
-    "Summarize the long-term supply agreement SA-2027-004 between VBI and Ostrava Photonics.",
-    "Summarize the board pack for VBI's board meeting of 10 December 2026.",
     "",
     "   ",
 ]
@@ -160,6 +155,27 @@ async def test_no_scope_still_runs_the_rest_of_the_chain() -> None:
     next_fn.assert_awaited_once()
 
 
+# A year or date that names a document, not a period: a title, an identifier, the date of one meeting.
+NAMED_BY_A_YEAR = [
+    "Summarize the VBI Group Policy Manual 2027.",
+    "Summarize the internal audit report IA-2026-07 on Project Tidewatch.",
+    "Summarize the long-term supply agreement SA-2027-004 between VBI and Ostrava Photonics.",
+    "Summarize the board pack for VBI's board meeting of 10 December 2026.",
+]
+
+
+@pytest.mark.parametrize("query", NAMED_BY_A_YEAR)
+def test_a_year_that_names_a_document_is_no_period_where_a_mode_fixes_the_tools(query: str) -> None:
+    assert not asks_for_period_summary(query, years_in_names=False)
+    # The turn's own grant (cloud) reads it as it always has.
+    assert asks_for_period_summary(query)
+
+
+@pytest.mark.parametrize("query", ABOUT_A_SPAN)
+def test_a_real_span_is_a_period_either_way(query: str) -> None:
+    assert asks_for_period_summary(query, years_in_names=False)
+
+
 class TestTheTimelineReplacesThePrefetchOnlyWhereItCanBeCalled:
     """A span question skipped the upfront search for the timeline tool even where the turn's tools left it out
     (Private CPU grants search and fetch only): the turn then answered from nothing."""
@@ -182,3 +198,12 @@ class TestTheTimelineReplacesThePrefetchOnlyWhereItCanBeCalled:
         assert timeline_replaces_prefetch(self.SPAN)
         monkeypatch.setenv("TIMELINE_SUMMARIES", "off")
         assert not timeline_replaces_prefetch(self.SPAN)
+
+    @pytest.mark.parametrize("query", [*ABOUT_A_SPAN, *NOT_ABOUT_A_SPAN, *NAMED_BY_A_YEAR])
+    def test_cloud_with_the_tool_decides_as_the_classifier_always_did(self, query: str) -> None:
+        # Cloud: the turn's own grant. Only a fixed tool set without the timeline differs (the test above).
+        assert timeline_replaces_prefetch(query) == asks_for_period_summary(query)
+
+    @pytest.mark.parametrize("query", NAMED_BY_A_YEAR)
+    def test_a_fixed_set_with_the_tool_keeps_the_search_for_a_document_named_by_a_year(self, query: str) -> None:
+        assert not timeline_replaces_prefetch(query, PROFILE_TOOLS["compact_plus"])

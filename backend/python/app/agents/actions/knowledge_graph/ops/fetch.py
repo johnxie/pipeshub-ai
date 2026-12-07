@@ -265,7 +265,7 @@ _SHOWING_FORMAT = "\n[showing {shown} of {total} sections]"
 _CONTINUES_FORMAT = "\n[record continues; {shown} of {total} sections shown]"
 SHOWING_NOTE_CHARS = max(len(f.format(shown=99_999, total=99_999)) for f in (_SHOWING_FORMAT, _CONTINUES_FORMAT))
 REF_NOT_SHOWN_NOTE = "is not a document shown in this turn"
-# A whole-record read in a Private mode is in reading order up to this many times the mode's fetch size, and ranked by
+# A whole-record read in a Private mode is in reading order up to this many times the mode's whole-read size, and ranked by
 # the request beyond it: on long records whose items are spread out, in-order reads showed 0-2 items where ranked
 # reads showed 4-10 (3,000-token fetch, long-set full-record questions).
 WHOLE_IN_ORDER_FACTOR = 2
@@ -343,6 +343,7 @@ async def execute_fetch_record(
         note_fetch_spent,
         record_ids_for_refs,
         turn_profile,
+        whole_fetch_tokens,
     )
     from app.agents.agent_loop.tool_adapter import _to_tool_output
     from app.harness.knowledge.caller import caller_user_id_of
@@ -432,16 +433,17 @@ async def execute_fetch_record(
         # never more than the read it replaces.
         budget.max_chars = min(budget.max_chars, focused_limit * max(len(record_ids), 1))
 
-    # A Private mode reads within what the turn's evidence has left (None: today's sizing).
-    private_tokens = fetch_tokens_left(context)
     # A summary, an overview, "list every ..." -- the answer is a property of the whole document, and the parts
-    # relevance would drop are exactly the ones whose absence changes the answer. Read it in order instead and let
-    # the model continue; the router already classified the request (`needs_whole_document`, set in `router.py`),
-    # or the model asked for the whole record. A focused read is the model asking for one part, whatever the question.
+    # relevance would drop are exactly the ones whose absence changes the answer. Read it whole (in order, or ranked
+    # when far too long) and let the model continue; the router already classified the request
+    # (`needs_whole_document`, set in `router.py`), or the model asked for the whole record. A focused read is the
+    # model asking for one part, whatever the question.
     wants_everything = not focus and (whole_record or bool(
         getattr(context, "needs_whole_document", False)
         or context.tool_state.get("needs_whole_document")
     ))
+    # A Private mode reads within what the turn has left, a whole read with more room (None: today's sizing).
+    private_tokens = fetch_tokens_left(context, whole=wants_everything)
     if private_tokens is not None and private_tokens < MIN_PRIVATE_FETCH_TOKENS:
         if wants_everything:
             context.tool_state[PARTIAL_READ_STATE_KEY] = True
@@ -513,7 +515,7 @@ async def execute_fetch_record(
         whole_in_order_chars: int | None = None
         if private_tokens is not None:
             budget.max_chars = min(budget.max_chars, fetch_chars_within(private_tokens, records))
-            mode_fetch_tokens = turn_profile(context).budget.fetch_tokens or private_tokens
+            mode_fetch_tokens = whole_fetch_tokens(turn_profile(context).budget) or private_tokens
             whole_in_order_chars = WHOLE_IN_ORDER_FACTOR * fetch_chars_within(mode_fetch_tokens, records)
             budget.charge_framing_chars(len(records) * SHOWING_NOTE_CHARS)
         image_budget: ImageBudget = context.tool_state.setdefault("image_budget", ImageBudget())

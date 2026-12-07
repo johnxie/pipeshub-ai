@@ -127,15 +127,15 @@ _NOT_A_PERIOD = re.compile(
 )
 
 
-def asks_for_period_summary(query: str | None) -> bool:
-    """Whether ``query`` asks what happened over a span of time."""
+def asks_for_period_summary(query: str | None, *, years_in_names: bool = True) -> bool:
+    """Whether ``query`` asks what happened over a span of time. ``years_in_names=False`` reads a year or date that
+    names a document (`_NOT_A_PERIOD`) as no time cue."""
     if not query or not query.strip():
         return False
     if any(pattern.search(query) for pattern in _SPAN_PATTERNS):
         return True
-    return any(pattern.search(query) for pattern in _RECAP_PATTERNS) and bool(
-        _TIME_CUE.search(_NOT_A_PERIOD.sub(" ", query))
-    )
+    cues = query if years_in_names else _NOT_A_PERIOD.sub(" ", query)
+    return any(pattern.search(query) for pattern in _RECAP_PATTERNS) and bool(_TIME_CUE.search(cues))
 
 
 def timeline_replaces_prefetch(query: str | None, granted: Collection[str] | None = None) -> bool:
@@ -147,11 +147,15 @@ def timeline_replaces_prefetch(query: str | None, granted: Collection[str] | Non
 
     ``granted`` is the turn's tool set where its mode fixes one (an AI mode's
     profile); None is the turn's own grant, which holds the timeline tool
-    wherever the switch is on. A set without the timeline tool keeps the
-    search: nothing would replace it, and the turn would answer from nothing."""
+    wherever the switch is on, and is read exactly as before. A set without the
+    timeline tool keeps the search: nothing would replace it, and the turn
+    would answer from nothing. A set with it does not read a year that names a
+    document ("Policy Manual 2027", "IA-2026-07") as a period."""
     if granted is not None and TIMELINE_TOOL_NAME not in granted:
         return False
-    return timeline_summaries_enabled() and asks_for_period_summary(query)
+    # shortcut: names with a year read as periods on the turn's own grant (cloud), as they always have; apply
+    # `_NOT_A_PERIOD` there too once cloud's behaviour may change.
+    return timeline_summaries_enabled() and asks_for_period_summary(query, years_in_names=granted is None)
 
 
 def _timeline_granted(scope: Any) -> bool:  # noqa: ANN401

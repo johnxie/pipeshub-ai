@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sys
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -341,6 +342,18 @@ async def _plan_prefetch(**kwargs: Any) -> PrefetchResult:  # noqa: ANN401 - pre
     )
 
 
+class _OwnGate:
+    """The read gate as the asker's own records answer it."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        pass
+
+    async def decide_grants(self, ids: list[str]) -> dict[str, Any]:
+        from harness_core.knowledge.publications import ReadGrant
+
+        return {rid: ReadGrant("own") for rid in ids}
+
+
 class _FetchByRefModel(_Model):
     """Reads the whole document it was shown, by its ref, then lists what it read without saying it is partial."""
 
@@ -351,7 +364,8 @@ class _FetchByRefModel(_Model):
             return AIMessage(content="", tool_calls=[
                 {"name": FETCH_TOOL, "args": {"record_ids": [ref], "mode": "full"}, "id": "call-fetch"},
             ])
-        return AIMessage(content=f"The plan's actions: Action 0, Action 1 [source]({_DOC_REF.findall(_text(messages[1]))[0]}).")
+        shown = [m for m in messages if isinstance(m, HumanMessage)][-1]
+        return AIMessage(content=f"The plan's actions: Action 0, Action 1 [source]({_DOC_REF.findall(_text(shown))[0]}).")
 
 
 class TestFetchByRef:
@@ -431,6 +445,37 @@ _NO_EVIDENCE_QUERIES = [
     "Summarize the long-term supply agreement SA-2027-004 between VBI and Ostrava Photonics.",
     "Summarize the board pack for VBI's board meeting of 10 December 2026.",
 ]
+
+
+class TestAWholeRecordReadFitsThePrompt:
+    """A whole-record read may use up to `full_fetch_tokens`, within what the context's low-water mark leaves after
+    the history, the request and the evidence: the call that carries it fits the cpu prompt cap, keeps the history,
+    and the record arrives whole up to its "continues" line (no later layer cuts its tail)."""
+
+    @pytest.mark.parametrize("with_history", [False, True], ids=["first-turn", "history-at-cap"])
+    @pytest.mark.parametrize("full", [1_200, 2_400])
+    async def test_the_call_after_the_fetch_fits_max_prompt_tokens(
+        self, full: int, with_history: bool, monkeypatch: pytest.MonkeyPatch, record_property: Any,  # noqa: ANN401
+    ) -> None:
+        monkeypatch.setenv("PIPESHUB_PRIVATE_AI_BUDGET", json.dumps({"cpu": {"full_fetch_tokens": full}}))
+        monkeypatch.setattr(sys.modules[__name__], "_PLAN_ITEMS", [
+            f"Action {i}: item {i} of the plan, owned by owner {i}. " + "Detail of the action and its evidence. " * 6
+            for i in range(120)
+        ])
+        history = TestARealSizedCpuTurn()._history() if with_history else []
+        model = _FetchByRefModel()
+        with patch("app.utils.fetch_full_record.RecordReadGate", _OwnGate):
+            await _turn({"query": "List all actions in the management action plan, each with its owner.",
+                         "chatMode": "internal_search", "previousConversations": history}, model, prefetch=_plan_prefetch)
+        after = model.calls[1]
+        size = _prompt_tokens(after, model.tool_dicts[0])
+        fetched = _text(after[-1])
+        record_property("prompt_tokens_after_fetch", size)
+        record_property("fetch_tokens", estimate_tokens(fetched))
+        assert size <= CPU.max_prompt_tokens
+        assert CPU.fetch_tokens < estimate_tokens(fetched) <= full, "the whole read used more than an ordinary fetch"
+        assert "[record continues;" in fetched and "Do NOT use external URLs as citations." in fetched, "its tail was kept"
+        assert [_text(m) for m in after if m.type == "ai" and _text(m)] == [h["content"] for h in history[1::2]]
 
 
 class TestEveryCpuTurnGetsEvidence:
@@ -697,3 +742,32 @@ class TestThinking:
             )
             await _drain(response)
         assert build.await_args.kwargs["reasoning_effort"] == built
+
+
+class TestNoExtraWorkOffTheCompactProfiles:
+    """Cloud and gpu_large (the standard profile) never measure evidence coverage, count placed tokens or map refs:
+    the work the compact profiles add is skipped, not only its effect (the bytes are pinned by
+    `test_chat_turn_off_compact_golden.py`)."""
+
+    @pytest.mark.parametrize("mode", ["cloud", "gpu_large"])
+    async def test_the_compact_work_is_not_done(self, mode: str) -> None:
+        from app.agents.agent_loop import private_turn
+        from tests.integration.test_chat_turn_off_compact_golden import _CASES, _CONFIGS
+        from tests.integration.test_chat_turn_off_compact_golden import _run as run_golden
+
+        refs = private_turn.record_ids_for_refs
+        mapped: list[list[str]] = []
+
+        def recording(context: Any, ids: list[str]) -> Any:  # noqa: ANN401
+            result = refs(context, ids)
+            if result != (ids, []):
+                mapped.append(ids)
+            return result
+
+        with (
+            patch("app.agents.chat_modes.setup._shows_part", side_effect=AssertionError("coverage measured")),
+            patch("app.ai_mode.tokens.estimate_tokens", side_effect=AssertionError("placed tokens counted")),
+            patch.object(private_turn, "record_ids_for_refs", recording),
+        ):
+            sent = await run_golden(_CASES["list_request_fetches_by_ref"], _CONFIGS[mode])
+        assert sent["model_calls"] == 3 and mapped == []

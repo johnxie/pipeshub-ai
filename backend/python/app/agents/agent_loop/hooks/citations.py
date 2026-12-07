@@ -240,7 +240,7 @@ class _FetchFullRecordTool(Tool):
     # Accepted only while TARGETED_RETRIEVAL is on, so the tool reads the same
     # as before when it is off.
     _FOCUSED_ARGS = ("query",)
-    # Accepted only in a Private mode, whose compact schema offers it (`compact_prompt.py`).
+    # Accepted only on a fixed-tool Private turn, whose compact schema offers it (`compact_prompt.py`).
     _PRIVATE_ARGS = ("mode",)
 
     def __init__(self, collector: CitationCollector, context: AgentContext) -> None:
@@ -377,7 +377,7 @@ class _FetchFullRecordTool(Tool):
         return records
 
     async def execute(self, **kwargs: Any) -> ToolOutput:  # noqa: ANN401
-        from app.agents.agent_loop.private_turn import turn_profile
+        from app.agents.agent_loop.private_turn import fixed_tool_turn
         from app.harness.knowledge.knowledge_service import (
             FetchRequest,
             KnowledgeCall,
@@ -391,7 +391,7 @@ class _FetchFullRecordTool(Tool):
             (*self._ACCEPTED_ARGS, *self._FOCUSED_ARGS)
             if self._focused_reads() else self._ACCEPTED_ARGS
         )
-        if turn_profile(self._context).private:
+        if fixed_tool_turn(self._context):
             accepted = (*accepted, *self._PRIVATE_ARGS)
         unexpected = sorted(set(kwargs) - set(accepted))
         if unexpected:
