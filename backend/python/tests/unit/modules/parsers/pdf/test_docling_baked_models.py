@@ -682,18 +682,28 @@ def _gated_docling(monkeypatch: pytest.MonkeyPatch, release: threading.Event, st
 
 
 class _SpyLock:
-    """The converter lock, reporting when the PDF thread asks for it: the PDF thread is then known to be waiting behind
-    the held DOCX build (or to have taken the lock), so no timer is needed to learn that it got that far."""
+    """The converter lock, reporting who holds it and when the PDF thread asks for it: the DOCX build must be held
+    under the lock (``holder``), and the PDF thread is then known to be waiting behind it (``asked``), so no timer is
+    needed to learn either."""
 
     def __init__(self, asked: threading.Event) -> None:
         self._lock, self._asked = threading.RLock(), asked
+        self.holder: str | None = None
+        self._depth = 0
 
     def acquire(self, *args: object, **kwargs: object) -> bool:
-        if threading.current_thread().name == "pdf":
+        name = threading.current_thread().name
+        if name == "pdf":
             self._asked.set()
-        return self._lock.acquire(*args, **kwargs)
+        got = self._lock.acquire(*args, **kwargs)
+        if got:
+            self.holder, self._depth = name, self._depth + 1
+        return got
 
     def release(self) -> None:
+        self._depth -= 1
+        if self._depth == 0:
+            self.holder = None
         self._lock.release()
 
     def __enter__(self) -> bool:
@@ -716,7 +726,8 @@ def test_a_converter_built_while_the_models_are_rejected_cannot_replace_the_rebu
     _gated_docling(monkeypatch, release, started)
     monkeypatch.setattr(dp, "_converter", None)
     monkeypatch.setattr(dp, "_pdf_probe_done", False)
-    monkeypatch.setattr(dp, "_converter_lock", _SpyLock(asked))
+    spy = _SpyLock(asked)
+    monkeypatch.setattr(dp, "_converter_lock", spy)
     monkeypatch.setattr(dp, "require_off_loop", lambda: None)
 
     def pdf() -> None:
@@ -728,6 +739,7 @@ def test_a_converter_built_while_the_models_are_rejected_cannot_replace_the_rebu
     try:
         docx.start()
         assert started.wait(10), "the first build did not start"
+        assert spy.holder == "docx", "the DOCX build runs outside the converter lock"
         pdf_thread.start()
         assert asked.wait(10), "the PDF thread never went through the converter lock"
         assert not pdf_done.is_set(), "the PDF thread finished while the DOCX build was held"
