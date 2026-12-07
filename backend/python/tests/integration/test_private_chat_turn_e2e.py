@@ -309,9 +309,10 @@ class TestBlockCitations:
         assert "blockIndex=13" in live
 
 
-# A long record the prefetch showed two passages of; a list question needs all of it.
+# A record the prefetch showed two passages of; a list question needs all of it. Longer than one cpu fetch, within
+# twice it, so a whole read is in reading order (`fetch.WHOLE_IN_ORDER_FACTOR`).
 _PLAN = {"id": "rec-plan-0009", "record_name": "Management Action Plan", "origin": "UPLOAD"}
-_PLAN_ITEMS = [f"Action {i}: item {i} of the plan, owned by owner {i}. " + "Detail of the action. " * 4 for i in range(60)]
+_PLAN_ITEMS = [f"Action {i}: item {i} of the plan, owned by owner {i}. " + "Detail of the action. " * 4 for i in range(25)]
 
 
 def _plan_url(index: int) -> str:
@@ -325,7 +326,7 @@ async def _plan_prefetch(**kwargs: Any) -> PrefetchResult:  # noqa: ANN401 - pre
     units = [
         {"virtual_record_id": "vr-plan", "block_index": i, "block_type": "text", "content": _PLAN_ITEMS[i],
          "block_web_url": _plan_url(i), "metadata": {"recordId": _PLAN["id"], "recordName": _PLAN["record_name"]}}
-        for i in (7, 31)
+        for i in (7, 19)
     ]
     record = {
         **_PLAN, "virtual_record_id": "vr-plan", "frontend_url": fx.FRONTEND,
@@ -378,7 +379,7 @@ class TestFetchByRef:
         fetched = _text(model.calls[1][-1])
         positions = [fetched.index(f"Action {i}:") for i in range(5)]
         assert positions == sorted(positions), "the record is read from its start, in order"
-        assert re.search(r"\[record continues; \d+ of 60 sections shown\]", fetched)
+        assert re.search(rf"\[record continues; \d+ of {len(_PLAN_ITEMS)} sections shown\]", fetched)
         answer = events["RUN_FINISHED"][0]["result"]["answer"]
         assert answer.rstrip().endswith(PARTIAL_ANSWER_NOTE)
 

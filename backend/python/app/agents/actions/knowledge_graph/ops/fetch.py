@@ -265,6 +265,10 @@ _SHOWING_FORMAT = "\n[showing {shown} of {total} sections]"
 _CONTINUES_FORMAT = "\n[record continues; {shown} of {total} sections shown]"
 SHOWING_NOTE_CHARS = max(len(f.format(shown=99_999, total=99_999)) for f in (_SHOWING_FORMAT, _CONTINUES_FORMAT))
 REF_NOT_SHOWN_NOTE = "is not a document shown in this turn"
+# A whole-record read in a Private mode is in reading order up to this many times the mode's fetch size, and ranked by
+# the request beyond it: on long records whose items are spread out, in-order reads showed 0-2 items where ranked
+# reads showed 4-10 (3,000-token fetch, long-set full-record questions).
+WHOLE_IN_ORDER_FACTOR = 2
 
 
 def _private_selection(context: "AgentContext", record: dict[str, Any]) -> dict[str, Any]:
@@ -338,6 +342,7 @@ async def execute_fetch_record(
         fetch_tokens_left,
         note_fetch_spent,
         record_ids_for_refs,
+        turn_profile,
     )
     from app.agents.agent_loop.tool_adapter import _to_tool_output
     from app.harness.knowledge.caller import caller_user_id_of
@@ -504,8 +509,12 @@ async def execute_fetch_record(
         # PNG whose only block is an IMAGE) renders to an empty string.
         # `collected_images` keeps the images out of the text join so they
         # can ride the multipart return below instead of being dropped.
+        # A Private-mode whole read of a record more than this many characters is ranked, not read from the start.
+        whole_in_order_chars: int | None = None
         if private_tokens is not None:
             budget.max_chars = min(budget.max_chars, fetch_chars_within(private_tokens, records))
+            mode_fetch_tokens = turn_profile(context).budget.fetch_tokens or private_tokens
+            whole_in_order_chars = WHOLE_IN_ORDER_FACTOR * fetch_chars_within(mode_fetch_tokens, records)
             budget.charge_framing_chars(len(records) * SHOWING_NOTE_CHARS)
         image_budget: ImageBudget = context.tool_state.setdefault("image_budget", ImageBudget())
         admission = admission_from_state(context.tool_state)
@@ -570,7 +579,12 @@ async def execute_fetch_record(
             # blocks are ranked against what the model is looking for and the
             # gaps are announced.
             include_blocks = None
-            if not (fits or wants_everything or in_order):
+            # A whole read in order shows a record's opening; past twice what one fetch holds, the opening is a
+            # small share of it, and the blocks that match the request show more of what it asks for.
+            ranked_whole = (
+                wants_everything and whole_in_order_chars is not None and estimates[position] > whole_in_order_chars
+            )
+            if not (fits or (wants_everything and not ranked_whole) or in_order):
                 include_blocks = await select_relevant_blocks(
                     record=record,
                     virtual_record_id=record.get("virtual_record_id"),
