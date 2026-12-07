@@ -681,30 +681,56 @@ def _gated_docling(monkeypatch: pytest.MonkeyPatch, release: threading.Event, st
     return built
 
 
+class _SpyLock:
+    """The converter lock, reporting when the PDF thread asks for it: the PDF thread is then known to be waiting behind
+    the held DOCX build (or to have taken the lock), so no timer is needed to learn that it got that far."""
+
+    def __init__(self, asked: threading.Event) -> None:
+        self._lock, self._asked = threading.RLock(), asked
+
+    def acquire(self, *args: object, **kwargs: object) -> bool:
+        if threading.current_thread().name == "pdf":
+            self._asked.set()
+        return self._lock.acquire(*args, **kwargs)
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, *exc: object) -> None:
+        self.release()
+
+
 def test_a_converter_built_while_the_models_are_rejected_cannot_replace_the_rebuilt_one(
     fake_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A DOCX parse that read the image's directory before it was rejected finishes after the PDF thread rejected the
     models: its converter must not be stored over the Hub one, or every later PDF would read the rejected directory
-    again. Events order the threads; the one bounded wait is how long the PDF thread gets to finish while the DOCX
-    build is still held (a correct lock keeps it from finishing, a missing one lets it)."""
-    release, started, pdf_done = threading.Event(), threading.Event(), threading.Event()
+    again. Only events order the threads: the DOCX build is held, the PDF thread must reach the converter lock (which
+    it cannot take, so it cannot finish), and only then is the build released. Every wait is bounded, so a
+    regression fails the test instead of hanging it."""
+    release, started, asked = threading.Event(), threading.Event(), threading.Event()
+    pdf_done = threading.Event()
     _gated_docling(monkeypatch, release, started)
     monkeypatch.setattr(dp, "_converter", None)
     monkeypatch.setattr(dp, "_pdf_probe_done", False)
+    monkeypatch.setattr(dp, "_converter_lock", _SpyLock(asked))
     monkeypatch.setattr(dp, "require_off_loop", lambda: None)
 
     def pdf() -> None:
         dp._converter_for("a.pdf", b"%PDF-")
         pdf_done.set()
 
-    docx = threading.Thread(target=lambda: dp._converter_for("a.docx", b"PK\x03\x04"))
-    pdf_thread = threading.Thread(target=pdf)
+    docx = threading.Thread(target=lambda: dp._converter_for("a.docx", b"PK\x03\x04"), name="docx")
+    pdf_thread = threading.Thread(target=pdf, name="pdf")
     try:
         docx.start()
         assert started.wait(10), "the first build did not start"
         pdf_thread.start()
-        pdf_done.wait(1.0)  # without the lock the PDF thread finishes here, before the held build is released
+        assert asked.wait(10), "the PDF thread never went through the converter lock"
+        assert not pdf_done.is_set(), "the PDF thread finished while the DOCX build was held"
     finally:
         release.set()
         docx.join(20)
