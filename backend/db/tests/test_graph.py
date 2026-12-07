@@ -1629,7 +1629,7 @@ def test_the_address_and_site_lookups_read_their_keys_where_the_plain_statements
 # ---- indexes built and dropped outside the upgrade's transaction (db.migrate's online step) ------------------------------------------------
 ONLINE = ("nodes_record_ticket_url", "nodes_record_pending_vrid", "nodes_record_weburl", "nodes_record_ticket_site", "nodes_block_record_seek",
           "nodes_block_name_seek", "nodes_codefile_path_seek", "nodes_record_refresh_intent", "nodes_record_name_trgm")
-ONLINE_EDGES = ("edges_external_by_holder", "edges_external_by_app", "edges_by_record_group")      # graph_0026 and graph_0032, on graph.edges, which holds no rows here
+ONLINE_EDGES = ("edges_external_by_holder", "edges_external_by_app", "edges_app_by_holder", "edges_by_record_group")      # graph_0026, graph_0032 and graph_0033, on graph.edges, which holds no rows here
 RETIRED = ("nodes_block_record", "nodes_block_name")
 _DDL = re.compile(r"^(CREATE (UNIQUE )?INDEX|DROP INDEX|ALTER INDEX|REINDEX)\b", re.I)
 
@@ -2200,13 +2200,13 @@ def test_the_query_service_cannot_call_the_build_counters_vetted_read(rdb):
             c.execute(GEN_CALL)
 
 
-def test_downgrading_graph_0032_gives_back_the_vetted_opt_in_of_the_edges(rdb):
+def test_downgrading_graph_0033_gives_back_the_vetted_opt_in_of_the_edges(rdb):
     """The upgrade opts graph.edges into vetted reads (a policy on every partition and a SELECT for the vetted role); the downgrade undoes
-    both, so the database is as graph_0031 left it and migrates again."""
+    both, so the database is as graph_0032 left it and migrates again."""
     from .conftest import run_migrate
     from .test_integration import MIGRATE
     cluster, name = rdb
-    r = run_migrate(cluster.url(name, MIGRATE), "downgrade", "graph_0031", PG_MIGRATE_ALLOW_DOWNGRADE="1")
+    r = run_migrate(cluster.url(name, MIGRATE), "downgrade", "graph_0032", PG_MIGRATE_ALLOW_DOWNGRADE="1")
     assert r.returncode == 0, r.stdout + r.stderr
     with connect(cluster, name) as c:
         assert c.execute("SELECT count(*) FROM pg_policy p JOIN pg_class k ON k.oid = p.polrelid JOIN pg_namespace n ON n.oid = k.relnamespace "
