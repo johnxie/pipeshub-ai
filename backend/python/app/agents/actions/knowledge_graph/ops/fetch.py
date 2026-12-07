@@ -260,7 +260,11 @@ NO_ROOM_NOTE = (
 )
 # Fixed text, so the line costs the same every time and a record's bytes do not depend on the call.
 _SHOWING_FORMAT = "\n[showing {shown} of {total} sections]"
-SHOWING_NOTE_CHARS = len(_SHOWING_FORMAT.format(shown=99_999, total=99_999))
+# A whole-record read that stopped before the end: the model is told the rest exists, so it does not answer as if
+# the list it read were complete.
+_CONTINUES_FORMAT = "\n[record continues; {shown} of {total} sections shown]"
+SHOWING_NOTE_CHARS = max(len(f.format(shown=99_999, total=99_999)) for f in (_SHOWING_FORMAT, _CONTINUES_FORMAT))
+REF_NOT_SHOWN_NOTE = "is not a document shown in this turn"
 
 
 def _private_selection(context: "AgentContext", record: dict[str, Any]) -> dict[str, Any]:
@@ -278,8 +282,9 @@ def _private_selection(context: "AgentContext", record: dict[str, Any]) -> dict[
     return {"first": shown, "opening_share": 0.0, "headings_after_hits": True}
 
 
-def _showing_note(record: dict[str, Any], outcome: Any) -> str:  # noqa: ANN401 - RecordRenderOutcome
-    """The one line a Private-mode fetch adds when it showed part of a record: how many of its sections."""
+def _showing_note(record: dict[str, Any], outcome: Any, *, whole: bool = False) -> str:  # noqa: ANN401 - RecordRenderOutcome
+    """The one line a Private-mode fetch adds when it showed part of a record: how many of its sections, and for a
+    read of the whole record in order, that the record continues."""
     containers = record.get("block_containers") or {}
     sections = {
         b.get("index", 0)
@@ -287,7 +292,9 @@ def _showing_note(record: dict[str, Any], outcome: Any) -> str:  # noqa: ANN401 
         if isinstance(b, dict) and b.get("parent_block_index") is None
     }
     shown = len(sections & set(outcome.shown_blocks))
-    return _SHOWING_FORMAT.format(shown=shown, total=len(sections)) if shown < len(sections) else ""
+    if shown >= len(sections):
+        return ""
+    return (_CONTINUES_FORMAT if whole else _SHOWING_FORMAT).format(shown=shown, total=len(sections))
 
 
 async def execute_fetch_record(
@@ -301,6 +308,7 @@ async def execute_fetch_record(
     max_blocks: int | None = None,
     start_block_sent: bool = False,
     query: str | None = None,
+    whole_record: bool = False,
 ) -> tuple["ToolOutput", Any]:
     """Fetch one or more records end-to-end.
 
@@ -316,14 +324,20 @@ async def execute_fetch_record(
     record, rather than the whole record. A record that fits that size is read
     whole; a continuation (``start_block`` > 0) reads in order from there,
     within the same size. Ignored under THOROUGH_RETRIEVAL's full-read policy.
+
+    ``whole_record`` (the model's ``mode="full"``) reads each record from its start in reading order, as a request
+    the router judged to need the whole document does. In a Private mode the ids may also be citation ids of this
+    turn's evidence (``record_ids_for_refs``); one that names nothing this turn showed is answered as not available.
     """
     from app.agent_loop_lib.tools.base import ToolOutput
     from app.agents.actions.knowledge_graph.ops.id_recovery import unresolved_id_hint
     from app.agents.agent_loop.answer_rules import READ_RECORDS_IN_FULL_STATE_KEY
     from app.agents.agent_loop.private_turn import (
+        PARTIAL_READ_STATE_KEY,
         fetch_chars_within,
         fetch_tokens_left,
         note_fetch_spent,
+        record_ids_for_refs,
     )
     from app.agents.agent_loop.tool_adapter import _to_tool_output
     from app.harness.knowledge.caller import caller_user_id_of
@@ -378,6 +392,13 @@ async def execute_fetch_record(
     # call: `shape_tool_result_clearing` drops stale fetch results and tells the
     # model to re-call with the same arguments, which such a guard would refuse.
     # After resolve so a short label and its full id collapse to one entry.
+    record_ids, refused_refs = record_ids_for_refs(context, record_ids)
+    if refused_refs and not record_ids:
+        return ToolOutput(
+            success=False, error_code="not_found",
+            error=f"{', '.join(refused_refs)} {REF_NOT_SHOWN_NOTE}. Use the id of a <doc> or a search result shown "
+            "in this turn.",
+        ), citation_ref_mapper
     record_ids = list(dict.fromkeys(record_ids))
     requested_max = _requested_max_blocks(max_blocks)
     by_chars = fetch_size_by_chars_enabled()
@@ -408,7 +429,17 @@ async def execute_fetch_record(
 
     # A Private mode reads within what the turn's evidence has left (None: today's sizing).
     private_tokens = fetch_tokens_left(context)
+    # A summary, an overview, "list every ..." -- the answer is a property of the whole document, and the parts
+    # relevance would drop are exactly the ones whose absence changes the answer. Read it in order instead and let
+    # the model continue; the router already classified the request (`needs_whole_document`, set in `router.py`),
+    # or the model asked for the whole record. A focused read is the model asking for one part, whatever the question.
+    wants_everything = not focus and (whole_record or bool(
+        getattr(context, "needs_whole_document", False)
+        or context.tool_state.get("needs_whole_document")
+    ))
     if private_tokens is not None and private_tokens < MIN_PRIVATE_FETCH_TOKENS:
+        if wants_everything:
+            context.tool_state[PARTIAL_READ_STATE_KEY] = True
         return ToolOutput(success=True, data=NO_ROOM_NOTE), citation_ref_mapper
 
     config_service = getattr(context, "config_service", None) or getattr(context.graph_provider, "config_service", None)
@@ -434,6 +465,8 @@ async def execute_fetch_record(
             await structured_tool.coroutine(record_ids=readable, reason=reason)
             if readable else {"ok": False, "not_available_ids": []}
         )
+        # A ref this turn did not show reads like an id that does not exist.
+        outside = [*outside, *refused_refs]
         if outside and isinstance(result, dict):
             result["not_available_ids"] = [*(result.get("not_available_ids") or []), *outside]
     except Exception as exc:
@@ -481,17 +514,6 @@ async def execute_fetch_record(
         # the ranking back toward the passages search already showed.
         selection_query = focus or build_selection_query(context.query, reason)
         selected_before: set[str] = context.tool_state.setdefault(FETCH_SELECTED_RECORDS_KEY, set())
-        # A summary, an overview, "what are the risks", "does it mention X
-        # anywhere" — the answer is a property of the whole document, and
-        # the parts relevance would drop are exactly the ones whose absence
-        # changes the answer. Read it in order instead and let the model
-        # continue; the router already classified the request
-        # (`needs_whole_document`, set in `router.py`).
-        # A focused read is the model asking for one part, whatever the question.
-        wants_everything = not focus and bool(
-            getattr(context, "needs_whole_document", False)
-            or context.tool_state.get("needs_whole_document")
-        )
 
         # Everything the result carries besides the records is held back
         # first, so the records cannot push it past the tool-result cap. The
@@ -613,7 +635,10 @@ async def execute_fetch_record(
                     budget.charge_framing(note)
                     rendered += note
             if private_tokens is not None:
-                rendered += _showing_note(record, outcome)
+                note = _showing_note(record, outcome, whole=wants_everything)
+                if note and wants_everything:
+                    context.tool_state[PARTIAL_READ_STATE_KEY] = True
+                rendered += note
             parts.append(rendered)
 
         text = "\n".join(parts)

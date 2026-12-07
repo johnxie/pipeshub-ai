@@ -309,6 +309,80 @@ class TestBlockCitations:
         assert "blockIndex=13" in live
 
 
+# A long record the prefetch showed two passages of; a list question needs all of it.
+_PLAN = {"id": "rec-plan-0009", "record_name": "Management Action Plan", "origin": "UPLOAD"}
+_PLAN_ITEMS = [f"Action {i}: item {i} of the plan, owned by owner {i}. " + "Detail of the action. " * 4 for i in range(60)]
+
+
+def _plan_url(index: int) -> str:
+    return fx.build_block_web_url(fx.FRONTEND, _PLAN["id"], index)
+
+
+async def _plan_prefetch(**kwargs: Any) -> PrefetchResult:  # noqa: ANN401 - prefetch_retrieval's keywords
+    from app.utils.chat_helpers import CitationRefMapper
+
+    mapper = kwargs.get("ref_mapper") or CitationRefMapper()
+    units = [
+        {"virtual_record_id": "vr-plan", "block_index": i, "block_type": "text", "content": _PLAN_ITEMS[i],
+         "block_web_url": _plan_url(i), "metadata": {"recordId": _PLAN["id"], "recordName": _PLAN["record_name"]}}
+        for i in (7, 31)
+    ]
+    record = {
+        **_PLAN, "virtual_record_id": "vr-plan", "frontend_url": fx.FRONTEND,
+        "block_containers": {
+            "blocks": [{"index": i, "type": "text", "data": text} for i, text in enumerate(_PLAN_ITEMS)],
+            "block_groups": [],
+        },
+    }
+    return PrefetchResult(
+        formatted_context="shown", final_results=units, virtual_record_id_to_result={"vr-plan": record},
+        tool_records=[record], citation_ref_mapper=mapper, is_empty=False, ranked_results=units,
+    )
+
+
+class _FetchByRefModel(_Model):
+    """Reads the whole document it was shown, by its ref, then lists what it read without saying it is partial."""
+
+    def _next(self, messages: list[BaseMessage]) -> AIMessage:
+        self.calls.append(list(messages))
+        if len(self.calls) == 1:
+            ref = _DOC_REF.findall(_text(messages[-1]))[0]
+            return AIMessage(content="", tool_calls=[
+                {"name": FETCH_TOOL, "args": {"record_ids": [ref], "mode": "full"}, "id": "call-fetch"},
+            ])
+        return AIMessage(content=f"The plan's actions: Action 0, Action 1 [source]({_DOC_REF.findall(_text(messages[1]))[0]}).")
+
+
+class TestFetchByRef:
+    async def test_the_model_reads_a_shown_document_whole_by_its_ref_and_the_answer_says_it_is_partial(self) -> None:
+        from app.agents.agent_loop.private_turn import PARTIAL_ANSWER_NOTE
+        from harness_core.knowledge.publications import ReadGrant
+
+        asked: list[list[str]] = []
+
+        class _Gate:
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                pass
+
+            async def decide_grants(self, ids: list[str]) -> dict[str, ReadGrant]:
+                asked.append(list(ids))
+                return {rid: ReadGrant("own") for rid in ids}
+
+        model = _FetchByRefModel()
+        with patch("app.utils.fetch_full_record.RecordReadGate", _Gate):
+            events = await _turn({"query": "List all actions in the management action plan, each with its owner.",
+                                  "chatMode": "internal_search"}, model, prefetch=_plan_prefetch)
+        assert FETCH_TOOL in {t["name"] for t in model.tool_dicts[0]}, "fetch is offered on the first call"
+        assert _PLAN["id"] not in _humans(model.calls[0])[-1], "the evidence names documents by ref only"
+        assert asked == [[_PLAN["id"]]], "the ref reached the read gate as its record's id"
+        fetched = _text(model.calls[1][-1])
+        positions = [fetched.index(f"Action {i}:") for i in range(5)]
+        assert positions == sorted(positions), "the record is read from its start, in order"
+        assert re.search(r"\[record continues; \d+ of 60 sections shown\]", fetched)
+        answer = events["RUN_FINISHED"][0]["result"]["answer"]
+        assert answer.rstrip().endswith(PARTIAL_ANSWER_NOTE)
+
+
 class TestConversationBinding:
     @pytest.mark.parametrize("config", [_CpuConfig, _ConfigWithoutMode], ids=["cpu", "cloud"])
     async def test_every_model_call_carries_the_conversation(self, config: type) -> None:

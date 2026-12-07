@@ -1,0 +1,258 @@
+"""`knowledgegraph__fetch_record` in a Private mode takes the citation ids (``refN``) of this turn's evidence, so a
+small model can read a document it was shown without a search first; it can read a record whole, in order, and says
+when the record continues. Cloud reads as before."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from app.agents.actions.knowledge_graph.ops.fetch import execute_fetch_record
+from app.agents.agent_loop.private_turn import (
+    PARTIAL_ANSWER_NOTE,
+    PARTIAL_READ_STATE_KEY,
+    PROFILE_STATE_KEY,
+    record_ids_for_refs,
+    with_partial_note,
+)
+from app.agents.chat_modes.private_mode import CLOUD_PROFILE
+from app.utils.chat_helpers import CitationRefMapper, build_block_web_url
+from harness_core.knowledge.publications import ReadGrant
+from tests.unit.agents.actions.knowledge_graph.test_fetch_private_budget import (
+    _cpu,
+    _private_context,
+)
+from tests.unit.agents.actions.knowledge_graph.test_fetch_sizing import (
+    _context,
+    _fetch,
+    _hits,
+    _shown,
+    _text_record,
+)
+
+_FRONTEND = "https://app.test"
+_CONTINUES = re.compile(r"\[record continues; (\d+) of (\d+) sections shown\]")
+_SHOWING = re.compile(r"\[showing (\d+) of (\d+) sections\]")
+
+
+def _with_evidence(context: Any, *record_ids: str) -> CitationRefMapper:  # noqa: ANN401
+    """This turn's evidence as the prefetch leaves it: one passage of each record, under the turn's mapper."""
+    mapper = context.tool_state.get("citation_ref_mapper") or CitationRefMapper()
+    for record_id in record_ids:
+        url = build_block_web_url(_FRONTEND, record_id, 1)
+        mapper.get_or_create_ref(url)
+        context.tool_state.setdefault("final_results", []).append(
+            {"virtual_record_id": f"vr-{record_id}", "block_web_url": url, "metadata": {"recordId": record_id}},
+        )
+    context.tool_state["citation_ref_mapper"] = mapper
+    return mapper
+
+
+async def _fetch_ids(context: Any, ids: list[str], **kwargs: object) -> tuple[Any, MagicMock]:  # noqa: ANN401
+    """Runs a fetch of ``ids`` and returns its output and the read tool, to see which record ids it was asked for."""
+    structured = MagicMock()
+    structured.coroutine = AsyncMock(return_value={
+        "ok": True, "records": [_text_record("a", 3, 40)], "not_available_ids": [],
+    })
+    with patch("app.utils.fetch_full_record.create_fetch_full_record_tool", return_value=structured):
+        output, _ = await execute_fetch_record(
+            context=context, virtual_records={}, citation_ref_mapper=context.tool_state.get("citation_ref_mapper"),
+            record_ids=ids, reason="read it", **kwargs,
+        )
+    return output, structured
+
+
+class TestARefNamesARecordOfThisTurn:
+    async def test_a_ref_of_the_evidence_reads_its_record(self) -> None:
+        context = _private_context()
+        _with_evidence(context, "rec-x", "rec-a")
+        _, structured = await _fetch_ids(context, ["ref2"])
+        structured.coroutine.assert_awaited_once_with(record_ids=["rec-a"], reason="read it")
+
+    async def test_refs_and_record_ids_mix_and_a_ref_to_an_id_already_named_reads_it_once(self) -> None:
+        context = _private_context()
+        _with_evidence(context, "rec-a")
+        _, structured = await _fetch_ids(context, ["ref1", "rec-a", "rec-b"])
+        structured.coroutine.assert_awaited_once_with(record_ids=["rec-a", "rec-b"], reason="read it")
+
+    async def test_a_ref_this_turn_did_not_show_is_refused_and_nothing_is_read(self) -> None:
+        context = _private_context()
+        _with_evidence(context, "rec-a")
+        output, structured = await _fetch_ids(context, ["ref7"])
+        assert not output.success and output.error_code == "not_found"
+        assert "ref7 is not a document shown in this turn" in output.error
+        structured.coroutine.assert_not_awaited()
+
+    async def test_a_ref_of_another_turn_is_refused(self) -> None:
+        # The mapper still knows an earlier turn's ref; this turn's evidence does not hold its passage.
+        context = _private_context()
+        mapper = CitationRefMapper()
+        mapper.restore([(build_block_web_url(_FRONTEND, "rec-old", 4), "ref1")])
+        context.tool_state["citation_ref_mapper"] = mapper
+        _with_evidence(context, "rec-a")
+        assert record_ids_for_refs(context, ["ref1", "ref2"]) == (["rec-a"], ["ref1"])
+        output, structured = await _fetch_ids(context, ["ref1"])
+        assert not output.success
+        structured.coroutine.assert_not_awaited()
+
+    async def test_a_refused_ref_beside_a_good_one_is_reported_not_available(self) -> None:
+        context = _private_context()
+        _with_evidence(context, "rec-a")
+        output, structured = await _fetch_ids(context, ["ref1", "ref9"])
+        structured.coroutine.assert_awaited_once_with(record_ids=["rec-a"], reason="read it")
+        assert output.success and "'ref9': not available" in output.data
+
+
+class TestARefIsCheckedLikeAnId:
+    async def test_the_asker_who_lost_access_reads_nothing_through_a_ref(self) -> None:
+        # The record is in this turn's map (cached) and in its evidence; the read gate still decides.
+        asked: list[list[str]] = []
+
+        class _DeniedGate:
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                pass
+
+            async def decide_grants(self, ids: list[str]) -> dict[str, ReadGrant]:
+                asked.append(list(ids))
+                return {rid: ReadGrant("denied") for rid in ids}
+
+        graph = AsyncMock()
+        graph.config_service = None
+        context = _private_context(graph_provider=graph)
+        _with_evidence(context, "rec-hr")
+        record = {**_text_record("hr", 3, 40), "id": "rec-hr"}
+        record["block_containers"]["blocks"][0]["data"] = "Salary band 7 for every engineer"
+        with patch("app.utils.fetch_full_record.RecordReadGate", _DeniedGate):
+            output, _ = await execute_fetch_record(
+                context=context, virtual_records={"vr-hr": record},
+                citation_ref_mapper=context.tool_state["citation_ref_mapper"], record_ids=["ref1"], reason="r",
+            )
+        assert asked == [["rec-hr"]]
+        assert not output.success and "Salary" not in str(output.data or output.error)
+
+
+class TestAWholeRecordRead:
+    async def test_mode_full_reads_in_order_and_says_the_record_continues(self) -> None:
+        context = _private_context(retrieval_service=_hits("b", [350, 360]))
+        text = await _fetch(context, [_text_record("b", 400, 400)], whole_record=True)
+        shown = _shown(text, "b")
+        assert shown == set(range(len(shown))) and 0 < len(shown) < 400, "the opening blocks, in reading order"
+        [(count, total)] = _CONTINUES.findall(text)
+        assert int(count) == len(shown) and int(total) == 400
+        assert not _SHOWING.search(text)
+        assert context.tool_state[PARTIAL_READ_STATE_KEY] is True
+
+    async def test_a_request_judged_whole_document_reads_the_same_way(self) -> None:
+        context = _private_context(retrieval_service=_hits("b", [350]), needs_whole_document=True)
+        text = await _fetch(context, [_text_record("b", 400, 400)])
+        assert _CONTINUES.search(text) and 0 in _shown(text, "b")
+
+    async def test_a_whole_record_that_fits_says_nothing_was_cut(self) -> None:
+        context = _private_context()
+        text = await _fetch(context, [_text_record("s", 3, 40)], whole_record=True)
+        assert _shown(text, "s") == {0, 1, 2}
+        assert not _CONTINUES.search(text) and PARTIAL_READ_STATE_KEY not in context.tool_state
+
+    async def test_the_default_read_is_still_ranked_by_the_question(self) -> None:
+        context = _private_context(retrieval_service=_hits("b", [350]))
+        text = await _fetch(context, [_text_record("b", 400, 400)])
+        assert 350 in _shown(text, "b") and _SHOWING.search(text) and not _CONTINUES.search(text)
+        assert PARTIAL_READ_STATE_KEY not in context.tool_state
+
+    async def test_no_room_left_for_a_whole_read_marks_the_answer_partial(self) -> None:
+        from app.agents.agent_loop.private_turn import FETCH_SPENT_STATE_KEY
+        from app.ai_mode.budget import STARTING_BUDGETS
+
+        context = _private_context()
+        context.tool_state[FETCH_SPENT_STATE_KEY] = STARTING_BUDGETS["cpu"].fetch_tokens
+        await _fetch(context, [_text_record("b", 400, 400)], whole_record=True)
+        assert context.tool_state[PARTIAL_READ_STATE_KEY] is True
+
+
+class TestTheAnswerSaysItIsPartial:
+    def _context(self, *, partial: bool = True, profile: Any = None) -> Any:  # noqa: ANN401
+        context = _context()
+        context.tool_state[PROFILE_STATE_KEY] = profile or _cpu()
+        if partial:
+            context.tool_state[PARTIAL_READ_STATE_KEY] = True
+        return context
+
+    def test_a_note_is_added_when_the_model_did_not_say_so(self) -> None:
+        answer = "1. Rotate certificates [source](ref1)\n2. Patch firmware [source](ref1)"
+        assert with_partial_note(self._context(), answer) == f"{answer}\n\n{PARTIAL_ANSWER_NOTE}"
+
+    @pytest.mark.parametrize("answer", [
+        "These are only part of the list: A, B.",
+        "The document continues past what I could read. A, B.",
+        "A partial list: A, B.",
+        "This is not the complete register: A, B.",
+    ])
+    def test_an_answer_that_says_so_is_left_alone(self, answer: str) -> None:
+        assert with_partial_note(self._context(), answer) == answer
+
+    def test_nothing_is_added_without_a_cut_read_or_in_cloud(self) -> None:
+        assert with_partial_note(self._context(partial=False), "A, B.") == "A, B."
+        cloud = self._context(profile=CLOUD_PROFILE)
+        assert with_partial_note(cloud, "A, B.") == "A, B."
+        assert with_partial_note(self._context(), "") == ""
+
+
+class TestCloud:
+    async def test_cloud_does_not_read_refs(self) -> None:
+        context = _context()
+        context.tool_state[PROFILE_STATE_KEY] = CLOUD_PROFILE
+        _with_evidence(context, "rec-a")
+        assert record_ids_for_refs(context, ["ref1"]) == (["ref1"], [])
+        _, structured = await _fetch_ids(context, ["ref1"])
+        structured.coroutine.assert_awaited_once_with(record_ids=["ref1"], reason="read it")
+
+
+class TestTheToolsModeArgument:
+    @staticmethod
+    def _tool(profile: Any) -> Any:  # noqa: ANN401
+        from types import SimpleNamespace
+
+        from app.agents.agent_loop.hooks.citations import (
+            CitationCollector,
+            _FetchFullRecordTool,
+        )
+
+        state: dict[str, Any] = {} if profile is None else {PROFILE_STATE_KEY: profile}
+        context = SimpleNamespace(tool_state=state, full_records_fetched=set())
+        return _FetchFullRecordTool(CitationCollector(context), context)  # type: ignore[arg-type]
+
+    async def _requests(self, tool: Any, **kwargs: object) -> tuple[Any, list[Any]]:  # noqa: ANN401
+        from app.agent_loop_lib.tools.base import ToolOutput
+        from app.harness.knowledge import knowledge_service as ks
+
+        sent: list[Any] = []
+
+        async def fetch(_self: object, _call: object, request: Any) -> ToolOutput:  # noqa: ANN401
+            sent.append(request)
+            return ToolOutput(success=True, data="ok")
+
+        with (
+            patch.object(ks.KnowledgeService, "fetch", fetch),
+            patch.object(ks.KnowledgeCall, "from_context", MagicMock()),
+            patch.object(ks, "backends_of", MagicMock()),
+        ):
+            output = await tool.execute(**kwargs)
+        return output, sent
+
+    async def test_a_private_turn_asks_for_the_whole_record(self) -> None:
+        output, [request] = await self._requests(self._tool(_cpu()), record_ids=["ref1"], mode="full")
+        assert output.success and request.whole_record is True and request.record_ids == ["ref1"]
+        _, [default] = await self._requests(self._tool(_cpu()), record_ids=["ref1"])
+        assert default.whole_record is False
+
+    async def test_a_mode_it_does_not_know_is_a_correctable_error(self) -> None:
+        output, sent = await self._requests(self._tool(_cpu()), record_ids=["ref1"], mode="ranked")
+        assert not output.success and 'mode must be "full"' in output.error and not sent
+
+    @pytest.mark.parametrize("profile", [None, CLOUD_PROFILE])
+    async def test_cloud_refuses_mode_as_before(self, profile: Any) -> None:  # noqa: ANN401
+        output, sent = await self._requests(self._tool(profile), record_ids=["r1"], mode="full")
+        assert not output.success and "Unexpected argument(s): mode" in output.error and not sent

@@ -8,6 +8,7 @@ cloud turn and nothing here changes it.
 from __future__ import annotations
 
 import logging
+import re
 from typing import TYPE_CHECKING, Any, Final
 
 from app.agents.chat_modes.private_mode import CLOUD_PROFILE, ChatProfile
@@ -27,6 +28,8 @@ FETCH_SPENT_STATE_KEY: Final = "private_fetch_spent"
 # of the earlier turns replayed into it.
 MESSAGE_BUDGET_STATE_KEY: Final = "private_message_budget"
 HISTORY_TOKENS_STATE_KEY: Final = "private_history_tokens"
+# Set when a fetch meant to read a whole record stopped before its end: the answer then covers only part of it.
+PARTIAL_READ_STATE_KEY: Final = "private_partial_read"
 
 
 def turn_profile(context: AgentContext | Any) -> ChatProfile:  # noqa: ANN401 - an AgentContext or a stand-in
@@ -47,6 +50,36 @@ def shown_record_ids(context: AgentContext | Any) -> frozenset[str]:  # noqa: AN
         if isinstance(record, dict) and record.get("id"):
             ids.add(str(record["id"]))
     return frozenset(ids)
+
+
+_REF_RE: Final = re.compile(r"ref\d+")
+
+
+def record_ids_for_refs(context: AgentContext | Any, ids: list[str]) -> tuple[list[str], list[str]]:  # noqa: ANN401
+    """The fetch's ids with each citation id (``refN``) of this turn's evidence turned into its record's id, and the
+    citation ids that name nothing this turn showed. A ref resolves only through a passage this turn retrieved for
+    this asker (``final_results``), never through the mapper alone, which may hold an earlier turn's ids. Outside a
+    Private mode the ids are returned as they are."""
+    if not turn_profile(context).private or not any(_REF_RE.fullmatch(i.strip()) for i in ids):
+        return ids, []
+    state = getattr(context, "tool_state", None) or {}
+    mapper = state.get("citation_ref_mapper")
+    ref_to_url = mapper.ref_to_url if mapper is not None else {}
+    record_of_url = {
+        unit.get("block_web_url"): str(record_id)
+        for unit in state.get("final_results") or ()
+        if (record_id := ((unit or {}).get("metadata") or {}).get("recordId"))
+    }
+    resolved: list[str] = []
+    refused: list[str] = []
+    for value in ids:
+        if not _REF_RE.fullmatch(value.strip()):
+            resolved.append(value)
+        elif record_id := record_of_url.get(ref_to_url.get(value.strip())):
+            resolved.append(record_id)
+        else:
+            refused.append(value)
+    return resolved, refused
 
 
 def fetch_tokens_left(context: AgentContext | Any) -> int | None:  # noqa: ANN401
@@ -125,6 +158,28 @@ def private_stream_text(context: AgentContext | Any, text: str, *, final: bool) 
     return accept_turn_citations(text if final else settled_for_stream(text), mapper, state.get(SHOWN_STATE_KEY) or ())[0]
 
 
+PARTIAL_ANSWER_NOTE: Final = (
+    "_This answer covers only part of the document: it is too long to read whole in this AI mode._"
+)
+# Words an answer uses when it already says it covers part of a document.
+_SAYS_PARTIAL_RE: Final = re.compile(
+    r"\b(?:only (?:a |the )?(?:part|parts|portion|some|first)|partial(?:ly)?|incomplete|"
+    r"not (?:the )?(?:whole|entire|full|complete)|(?:record|document) continues)\b",
+    re.IGNORECASE,
+)
+
+
+def with_partial_note(context: AgentContext | Any, text: str) -> str:  # noqa: ANN401
+    """``text``, with a fixed note when a whole-record read of this turn stopped short and the answer does not say
+    it covers only part of the record. Unchanged outside a Private mode."""
+    state = getattr(context, "tool_state", None) or {}
+    if not text.strip() or not turn_profile(context).private or not state.get(PARTIAL_READ_STATE_KEY):
+        return text
+    if _SAYS_PARTIAL_RE.search(text):
+        return text
+    return f"{text.rstrip()}\n\n{PARTIAL_ANSWER_NOTE}"
+
+
 async def seed_private_history(agent: Agent, context: AgentContext, profile: ChatProfile) -> int:
     """Seeds the agent with the earlier turns as a Private mode replays them: questions and answers only
     (`private_history`)."""
@@ -150,7 +205,8 @@ async def seed_private_history(agent: Agent, context: AgentContext, profile: Cha
 
 
 __all__ = [
-    "FETCH_SPENT_STATE_KEY", "HISTORY_TOKENS_STATE_KEY", "MESSAGE_BUDGET_STATE_KEY", "PROFILE_STATE_KEY", "SHOWN_STATE_KEY",
+    "FETCH_SPENT_STATE_KEY", "HISTORY_TOKENS_STATE_KEY", "MESSAGE_BUDGET_STATE_KEY", "PARTIAL_ANSWER_NOTE",
+    "PARTIAL_READ_STATE_KEY", "PROFILE_STATE_KEY", "SHOWN_STATE_KEY",
     "evidence_share", "fetch_chars_within", "fetch_tokens_left", "note_fetch_spent", "private_stream_text",
-    "seed_private_history", "shown_record_ids", "turn_profile",
+    "record_ids_for_refs", "seed_private_history", "shown_record_ids", "turn_profile", "with_partial_note",
 ]
