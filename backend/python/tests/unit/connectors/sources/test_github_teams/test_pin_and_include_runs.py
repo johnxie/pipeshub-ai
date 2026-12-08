@@ -20,6 +20,7 @@ from tests.support.fake_github_git import FakeGitRepo
 from tests.unit.connectors.sources.test_github_teams.conftest import (
     make_mock_connector,
     make_repo,
+    failed_response,
     ok_response,
 )
 
@@ -133,15 +134,25 @@ class TestPinnedRuns:
 
     async def test_a_pin_on_an_empty_repository_is_a_failed_run_not_nothing_to_sync(self) -> None:
         """An unpinned empty repository is nothing to sync (a clean True). A pin names a commit or tag that must exist, so on a repository with
-        no commit it is a failure: the run returns False, the project reports the repository as "did not sync completely", and nothing is pruned."""
+        no commit it is a failure: the run returns False, the project reports the repository as "did not sync completely", and nothing is
+        pruned. The repository is modelled as GitHub answers for one with no commit: 404 for its branch and 409 "Git Repository is empty" for
+        its commits. A refused pin never asks whether the repository is empty (that question belongs to the branch path), and a read of its
+        ref outside a run fails closed too."""
         c = _connector(FakeGitRepo(), _filters(pins=["acme/widgets@v1"]))
+        c.data_source.get_branch = AsyncMock(return_value=failed_response("Branch not found", status_code=404))
+        c.data_source.list_commits_first_and_last = AsyncMock(return_value=failed_response("Git Repository is empty.", status_code=409))
         sync = _sync(c)
+        sync._is_empty = AsyncMock(return_value=True)
 
         assert await sync.run(make_repo()) is False
 
+        sync._is_empty.assert_not_awaited()
+        c.data_source.list_commits_first_and_last.assert_not_awaited()
         sync._full_sync.assert_not_awaited()
         sync._incremental_sync.assert_not_awaited()
         assert not c._store
+        with pytest.raises(PinError):
+            await ReposSync(c).ref_of(make_repo())
 
     async def test_the_branch_moving_on_changes_nothing_for_a_pinned_repository(self) -> None:
         git = _git()
@@ -820,4 +831,19 @@ class TestThePersonalConnectorRunsPinsAndIncludesToo:
 
         assert await c.repos.run(make_repo()) is True
 
-        assert c.repos._policy.include_specs
+        assert c.repos._policy.include_specs == ("chrome/",)
+
+
+@pytest.mark.parametrize("module, cls", [
+    ("app.connectors.sources.github_teams.connector", "GitHubTeamsConnector"),
+    ("app.connectors.sources.github.connector", "GithubConnector"),
+])
+def test_both_github_connectors_declare_the_pin_and_path_filters(module: str, cls: str) -> None:
+    """The pin and path entries are saved through the connector's declared filter fields: a connector that does not declare one has no way to
+    set it, so the personal connector's builder must list the same three as the team connector's."""
+    import importlib
+
+    connector = getattr(importlib.import_module(module), cls)
+    declared = {f["name"] for f in connector._connector_metadata["config"]["filters"]["sync"]["schema"]["fields"]}
+
+    assert {SyncFilterKey.PINNED_REVISIONS.value, SyncFilterKey.INCLUDE_PATHS.value, SyncFilterKey.EXCLUDE_PATHS.value} <= declared
