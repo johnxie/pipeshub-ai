@@ -179,10 +179,9 @@ async def _neo4j_hits(graph: Any, query: str, params: dict) -> tuple[int, list[s
 STATUS_SETS = [None, ["QUEUED"], ["COMPLETED", "QUEUED"]]
 
 
+@pytest.mark.neo4j_only
 @pytest.mark.parametrize("statuses", STATUS_SETS, ids=["no-filter", "one-status", "two-statuses"])
 async def test_neo4j_a_page_costs_the_same_in_a_connector_four_times_larger(world: World, statuses: list[str] | None) -> None:
-    if world.backend != "neo4j":
-        pytest.skip("not applicable on arango: the db hits gate reads a Neo4j PROFILE")
     small_key, large_key = world.keys[world.small][SMALL // 2], world.keys[world.large][SMALL // 2]
     small = await _neo4j_hits(world.graph, *await _capture(world, world.small, statuses, small_key))
     large = await _neo4j_hits(world.graph, *await _capture(world, world.large, statuses, large_key))
@@ -191,9 +190,8 @@ async def test_neo4j_a_page_costs_the_same_in_a_connector_four_times_larger(worl
     assert not {"Union", "Distinct"} & set(large[1]), large[1]   # an OR in the visibility test splits the seek and sorts the connector
 
 
+@pytest.mark.neo4j_only
 async def test_neo4j_a_deep_page_costs_what_the_first_page_costs(world: World) -> None:
-    if world.backend != "neo4j":
-        pytest.skip("not applicable on arango: the db hits gate reads a Neo4j PROFILE")
     first = await _neo4j_hits(world.graph, *await _capture(world, world.large, None, ""))
     deep = await _neo4j_hits(world.graph, *await _capture(world, world.large, None, world.keys[world.large][LARGE - 2 * PAGE - 1]))
     assert deep[0] <= first[0] * 1.15, (first[0], deep[0])
@@ -215,10 +213,9 @@ async def _arango_reads(world: World, query: str, binds: dict) -> tuple[int, int
     return read("isOfType"), read("records")
 
 
+@pytest.mark.arango_only
 @pytest.mark.parametrize("statuses", STATUS_SETS, ids=["no-filter", "one-status", "two-statuses"])
 async def test_arango_a_page_reads_the_edges_of_its_own_records_in_a_connector_four_times_larger(world: World, statuses: list[str] | None) -> None:
-    if world.backend != "arango":
-        pytest.skip("not applicable on neo4j: the gate reads an ArangoDB profile")
     async def reads(connector: str) -> tuple[int, int]:
         sent = await _capture_all(world, connector, statuses, world.keys[connector][SMALL // 2])
         per_statement = [await _arango_reads(world, query, params) for query, params in sent]
@@ -230,9 +227,8 @@ async def test_arango_a_page_reads_the_edges_of_its_own_records_in_a_connector_f
     assert large[1] <= small[1] * 1.15 + PAGE, (small, large)
 
 
+@pytest.mark.neo4j_only
 async def test_neo4j_the_statement_uses_no_deprecated_form_and_a_status_filter_seeks_the_status_index(world: World) -> None:
-    if world.backend != "neo4j":
-        pytest.skip("not applicable on arango: the gate reads a Neo4j result summary")
     for statuses, index_property in ((None, None), (["QUEUED"], "indexingStatus"), (["QUEUED", "COMPLETED"], "indexingStatus")):
         query, params = await _capture(world, world.large, statuses, world.keys[world.large][SMALL // 2])
         async with world.graph.client.driver.session(database=world.graph.client.database) as session:
@@ -248,10 +244,9 @@ async def test_neo4j_the_statement_uses_no_deprecated_form_and_a_status_filter_s
             assert all("indexingStatus" not in op["args"].get("Details", "") for op in seeks), [op["args"] for op in seeks]
 
 
+@pytest.mark.arango_only
 async def test_arango_the_scan_uses_the_named_index_and_no_sort_whatever_the_statistics(world: World) -> None:
     """The planner chose [orgId, connectorId, indexingStatus, _key] for a no-filter page once the statistics aged (a fresh store did not)."""
-    if world.backend != "arango":
-        pytest.skip("not applicable on neo4j: the plan gate reads an ArangoDB explain")
     client = world.graph.http_client
     session = await client._get_session()
     for statuses, fields in ((None, ["connectorId", "_key"]), (["QUEUED"], ["orgId", "connectorId", "indexingStatus", "_key"])):
