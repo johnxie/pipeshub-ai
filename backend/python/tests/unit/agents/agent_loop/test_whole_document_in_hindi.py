@@ -116,3 +116,61 @@ async def test_both_router_paths_apply_it_on_a_fixed_tool_turn_only(chat_mode: s
     assert not await _route(chat_mode, pinpoint, _cpu())
     assert not await _route(chat_mode, whole, CLOUD_PROFILE)
     assert not await _route(chat_mode, whole, None)
+
+
+# A second, fresh set of whole-document requests in each language.
+WHOLE_DEVANAGARI_2 = [
+    "खरीद नीति के सभी प्रावधान बताइए।", "सुरक्षा रिपोर्ट का सारांश दीजिए।", "पूरी योजना संक्षेप में समझाओ।",
+    "अनुबंध की हर शर्त गिनाओ।", "बैठक में कौन-कौन से निर्णय हुए?", "ऑडिट के सारे निष्कर्ष बताओ।",
+    "इस पुस्तिका के मुख्य बिंदु क्या हैं?", "रोडमैप में क्या-क्या लक्ष्य हैं?", "पूरे दस्तावेज़ का निचोड़ दो।",
+    "मानक के प्रत्येक खंड का सार बताइए।", "बजट की सारी मदें गिनाओ।", "कार्यवृत्त का सार चाहिए।",
+    "नई नीति में सभी बदलाव बताओ।", "प्रस्तुति के सब पन्ने संक्षेप में बताओ।", "जोखिम रजिस्टर की पूरी सूची दो।",
+]
+WHOLE_HINGLISH_2 = [
+    "kharid policy ke saare provisions batao", "security report ka saransh dijiye", "poora plan short mein samjhao",
+    "contract ki har shart ginao", "meeting mein kaun kaun se decisions hue", "audit ke saare findings batao",
+    "is handbook ke mukhya bindu kya hain", "roadmap mein kya kya goals hain", "poore document ka nichod do",
+    "standard ke har section ka saar batao", "budget ke saare items ginao", "minutes ka khulasa karo",
+    "nayi policy ke sabhi changes batao", "presentation ki saari slides short mein batao", "risk register ki poori list do",
+]
+# Pinpoint questions built like whole-document requests: a quantifier and a document word in a who or when question,
+# a doubled question about people, "संक्षेप में" before a pinpoint, and English with "do".
+SHAPED_PINPOINT = [
+    "पूरी रिपोर्ट किसने लिखी?", "हर रिपोर्ट की तारीख क्या है?", "कौन कौन बैठक में आया था?", "संक्षेप में बताओ बजट कितना है।",
+    "मुख्य बिंदु किसने तय किए?", "सभी नियम कब लागू हुए?", "हर शर्त पर हस्ताक्षर किसने किए?", "क्या क्या नाम सूची में पहला है?",
+    "har report ki date kya hai", "kaun kaun meeting mein aaya tha", "short mein batao budget kitna hai",
+    "sabhi rules kab lagu hue",
+    "What do the pure terms of the lease say about rent?", "Do all sari items ship from Surat?",
+    "What do Saar plant reports say about output?", "What do the sari items cost?",
+]
+
+
+@pytest.mark.parametrize("request_text", WHOLE_DEVANAGARI_2 + WHOLE_HINGLISH_2)
+def test_a_second_set_of_whole_document_requests(request_text: str) -> None:
+    assert needs_whole_document(None, request_text) or whole_document_in_hindi(request_text)
+
+
+def test_pinpoint_questions_built_like_whole_document_requests_stay_ordinary() -> None:
+    # Two are still judged whole: "हर रिपोर्ट की तारीख क्या है?" and its Hinglish twin ask a fact of every report,
+    # with no who, when or where word to say so. Any third is a regression.
+    flagged = [q for q in SHAPED_PINPOINT if whole_document_in_hindi(q)]
+    assert set(flagged) <= {"हर रिपोर्ट की तारीख क्या है?", "har report ki date kya hai"}, flagged
+
+
+@pytest.mark.parametrize("request_text", [
+    # A who or when question with a request verb and every other shape of a whole-document request.
+    "सारांश किसने लिखा, बताओ",
+    "पूरी रिपोर्ट किसने लिखी, बताओ",
+    "mukhya bindu kisne tay kiye, batao",
+    "saare rules kab lagu hue, batao",
+    "Who wrote the poori report ka saransh? batao",
+])
+def test_a_who_or_when_question_is_never_a_whole_document_request(request_text: str) -> None:
+    assert not whole_document_in_hindi(request_text)
+
+
+def test_briefly_counts_unless_a_pinpoint_follows() -> None:
+    assert whole_document_in_hindi("कर्मचारी पुस्तिका को संक्षेप में समझाओ।")
+    assert not whole_document_in_hindi("संक्षेप में बताओ बजट कितना है।")
+    assert whole_document_in_hindi("employee handbook ko short mein samjhao")
+    assert not whole_document_in_hindi("short mein batao budget kitna hai")

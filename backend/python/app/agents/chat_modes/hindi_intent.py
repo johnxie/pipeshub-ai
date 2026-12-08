@@ -8,9 +8,11 @@ structural, on whole words (letters with their combining marks, so Devanagari wo
 - a quantifier (सब, सभी, हर, पूरा, sab, saare, har, poora, …) counts only when a document, part or list word follows
   within two words ("हर शर्त", "पूरी प्रस्तुति", "saare rules");
 - a summary word (सारांश, सार, निचोड़, saransh, saar, khulasa, …) counts only beside a request verb (दो, बताओ, do,
-  batao, …) and not in a who or when question about it ("सारांश किसने लिखा?");
-- "मुख्य बिंदु", a doubled question ("क्या-क्या लिखा है", "कौन-कौन सी मदें") and "संक्षेप में" / "short mein" count
-  as they are;
+  batao, …);
+- "मुख्य बिंदु" counts as it is; a doubled question counts only right before a document or item word or "लिखा"
+  ("क्या-क्या लिखा है", "कौन-कौन सी मदें"); "संक्षेप में" / "short mein" counts unless a pinpoint question word
+  follows ("संक्षेप में बताओ बजट कितना है");
+- no rule counts in a who, when or where question ("पूरी रिपोर्ट किसने लिखी?", "सभी नियम कब लागू हुए?");
 - Latin words count only in a request with Hinglish function words (ka, ki, ke, mein, …): plain English stays with the
   English check alone.
 """
@@ -52,15 +54,41 @@ REQUEST_VERBS: Final = frozenset({
     "kijiye",
 })
 # A who or when question about a summary is not a request for one.
-_ABOUT_IT: Final = frozenset({"किसने", "कौन", "कब", "किसका", "किसकी", "kisne", "kaun", "kab", "kiska", "kiski"})
-_PAIRS: Final = frozenset({("मुख्य", "बिंदु"), ("mukhya", "bindu"), ("संक्षेप", "में"), ("short", "mein")})
+# A who, when or where question is about a fact, not a whole document, whatever else it holds ("पूरी रिपोर्ट किसने
+# लिखी?", "सभी नियम कब लागू हुए?").
+_ABOUT_IT: Final = frozenset({
+    "किसने", "कौन", "कब", "कहाँ", "कहां", "किसका", "किसकी", "kisne", "kaun", "kab", "kahan", "kahaan", "kiska",
+    "kiski", "who", "whom", "whose", "when", "where",
+})
+# Words of a pinpoint question: "संक्षेप में" followed by one is a short answer to it, not a summary.
+_PINPOINT: Final = frozenset({
+    "कितना", "कितनी", "कितने", "kitna", "kitni", "kitne", *_ABOUT_IT,
+})
+_PAIRS: Final = frozenset({("मुख्य", "बिंदु"), ("mukhya", "bindu")})
+_BRIEFLY: Final = frozenset({("संक्षेप", "में"), ("short", "mein")})
+# A doubled question word asks for a document's items only right before one ("कौन-कौन सी मदें", "क्या-क्या लिखा
+# है"); "कौन कौन बैठक में आया" asks about people.
 _DOUBLED: Final = frozenset({"क्या", "कौन", "kya", "kaun"})
-# Words of a Hinglish sentence an English one does not use.
+_DOUBLED_LINKS: Final = frozenset({"सी", "से", "सा", "si", "se", "sa"})
+_WRITTEN: Final = frozenset({"लिखा", "लिखी", "likha", "likhi"})
+# Words of a Hinglish sentence an English one does not use ("do", "me" and "se" are English words too).
 _HINGLISH: Final = frozenset({
-    "ka", "ki", "ke", "mein", "me", "do", "batao", "kya", "hai", "hain", "karo", "ko", "se", "aur", "bhi", "wala",
-    "wali", "chahiye", "dijiye", "bataiye", "samjhao", "kitna", "kitni", "kaun", "kab", "kis",
+    "ka", "ki", "ke", "mein", "batao", "kya", "hai", "hain", "karo", "ko", "aur", "bhi", "wala", "wali", "chahiye",
+    "dijiye", "bataiye", "samjhao", "kitna", "kitni", "kaun", "kab", "kis",
 })
 _WINDOW: Final = 2
+
+
+def _doubled_at(words: list[str]) -> list[int]:
+    """Where a doubled question word asks for a document's items: the word after it (past "सी"/"se") is a document
+    or item word, or "लिखा"."""
+    found = []
+    for i in range(len(words) - 1):
+        if words[i] == words[i + 1] and words[i] in _DOUBLED:
+            rest = [w for w in words[i + 2: i + 4] if w not in _DOUBLED_LINKS][:1]
+            if rest and (rest[0] in DOCUMENT_WORDS or rest[0] in _WRITTEN):
+                found.append(i)
+    return found
 
 
 def whole_document_in_hindi(request_text: str) -> bool:
@@ -71,6 +99,13 @@ def whole_document_in_hindi(request_text: str) -> bool:
     # Latin words count only in a Hinglish request: "pure", "sari", "har" in English do not.
     if not _DEVANAGARI_RE.search(request_text) and not _HINGLISH.intersection(words):
         return False
+    doubled = _doubled_at(words)
+    # The doubled word itself ("कौन-कौन सी मदें") is no who-question.
+    rest = [w for i, w in enumerate(words) if not any(i in (d, d + 1) for d in doubled)]
+    if _ABOUT_IT.intersection(rest):
+        return False
+    if doubled:
+        return True
     for i, word in enumerate(words):
         if word in QUANTIFIERS:
             after = words[i + 1: i + 1 + _WINDOW]
@@ -78,10 +113,11 @@ def whole_document_in_hindi(request_text: str) -> bool:
                 return True
     if any(pair in _PAIRS for pair in zip(words, words[1:])):
         return True
-    if any(a == b and a in _DOUBLED for a, b in zip(words, words[1:])):
-        return True
+    for i, pair in enumerate(zip(words, words[1:])):
+        if pair in _BRIEFLY and not _PINPOINT.intersection(words[i + 2:]):
+            return True
     asked = set(words)
-    return bool(asked & SUMMARY_WORDS) and bool(asked & REQUEST_VERBS) and not asked & _ABOUT_IT
+    return bool(asked & SUMMARY_WORDS) and bool(asked & REQUEST_VERBS)
 
 
 __all__ = ["whole_document_in_hindi"]
