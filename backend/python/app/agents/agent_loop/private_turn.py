@@ -35,6 +35,19 @@ PLACED_TOKENS_STATE_KEY: Final = "private_placed_tokens"
 WHOLE_READ_TARGET_STATE_KEY: Final = "private_whole_read_target"
 # What a server-read turn restores when the read returns nothing: the ordinary evidence (`setup.py`).
 WHOLE_READ_FALLBACK_STATE_KEY: Final = "private_whole_read_fallback"
+# The history a server-read turn keeps so the read has room (tokens and turns), set where the read is decided and
+# applied by `shrink_history_for_read`.
+WHOLE_READ_HISTORY_STATE_KEY: Final = "private_whole_read_history"
+# Of `whole_fetch_tokens`, the share a server read must get; the history gives way for it, never the evidence.
+WHOLE_READ_SHARE: Final = 0.75
+# A request that leans on the conversation ("that document", "and what about section 3?"): it keeps the last two
+# exchanges, not one, when the history gives way for a read.
+_REFERS_BACK_RE: Final = re.compile(
+    r"^\s*(?:and|also|but|so|then|what about|how about)\b|\b(?:that|those|it|its|them|they|their|the same|"
+    r"the (?:other|former|latter|previous|second|first|third|last|above)|above|earlier|previous(?:ly)?|again|"
+    r"this one|that one)\b",
+    re.IGNORECASE,
+)
 # Set when a fetch meant to read a whole record stopped before its end: the answer then covers only part of it.
 PARTIAL_READ_STATE_KEY: Final = "private_partial_read"
 # Set when a request that needs whole documents was shown only parts of them: an answer given without a fetch then
@@ -122,21 +135,90 @@ def evidence_ref_of_records(context: AgentContext | Any) -> dict[str, str]:  # n
     return refs
 
 
-def whole_read_room(context: AgentContext | Any, placed_tokens: int) -> int | None:  # noqa: ANN401
+def whole_read_room(context: AgentContext | Any, placed_tokens: int, history_tokens: int | None = None) -> int | None:  # noqa: ANN401
     """What a whole-record read could use with ``placed_tokens`` in the person's message: `whole_fetch_tokens`,
-    within the low-water room of the messages' budget less the history (`fetch_tokens_left`'s room, before any
-    read). None when the turn has no such budget."""
+    within the low-water room of the messages' budget less the history (``history_tokens``, by default what was
+    seeded). None when the turn has no such budget."""
     profile = turn_profile(context)
     state = getattr(context, "tool_state", None) or {}
     room = state.get(MESSAGE_BUDGET_STATE_KEY)
     size = whole_fetch_tokens(profile.budget)
     if not profile.private or size is None or room is None:
         return None
+    history = int(state.get(HISTORY_TOKENS_STATE_KEY) or 0) if history_tokens is None else history_tokens
+    return max(0, min(size, _low_water(int(room)) - history - placed_tokens - _TURN_FRAMING_TOKENS))
+
+
+def _low_water(room: int) -> int:
     from app.agent_loop_lib.context.watermark import LOW_WATER_FRACTION
 
-    kept = int(int(room) * (1 - LOW_WATER_FRACTION))
-    history = int(state.get(HISTORY_TOKENS_STATE_KEY) or 0)
-    return max(0, min(size, kept - history - placed_tokens - _TURN_FRAMING_TOKENS))
+    return int(room * (1 - LOW_WATER_FRACTION))
+
+
+def history_for_read(context: AgentContext | Any, request_text: str, placed_tokens: int) -> tuple[int, int, int] | None:  # noqa: ANN401
+    """How the history gives way for a server read: (tokens the history may keep, turns it always keeps, tokens of
+    those turns). The read is to get `WHOLE_READ_SHARE` of `whole_fetch_tokens`; the history keeps at least the
+    last exchange, the last two when the request leans on the conversation. None when the turn replays no history
+    or has no budget to measure."""
+    from app.agent_loop_lib.core.tokens import count_tokens
+    from app.agents.chat_modes.private_history import private_history_messages
+
+    profile = turn_profile(context)
+    state = getattr(context, "tool_state", None) or {}
+    room = state.get(MESSAGE_BUDGET_STATE_KEY)
+    size = whole_fetch_tokens(profile.budget)
+    if not fixed_tool_turn(context) or size is None or room is None:
+        return None
+    messages = private_history_messages(
+        getattr(context, "previous_conversations", None) or [],
+        history_tokens=profile.budget.history_tokens, history_low_tokens=profile.budget.history_low_tokens,
+    )
+    if not messages:
+        return None
+    keep = 2 if _REFERS_BACK_RE.search(request_text) else 1
+    kept_tokens = count_tokens(messages[-2 * keep:])
+    allowed = _low_water(int(room)) - placed_tokens - _TURN_FRAMING_TOKENS - int(size * WHOLE_READ_SHARE)
+    return max(allowed, kept_tokens), keep, kept_tokens
+
+
+async def shrink_history_for_read(agent: Agent | None, context: AgentContext) -> bool:
+    """Reseeds a server-read turn's history within what `history_for_read` allowed (oldest turns first, the last
+    exchanges kept), so the read gets its room. Returns whether it changed anything."""
+    plan = context.tool_state.pop(WHOLE_READ_HISTORY_STATE_KEY, None)
+    if agent is None or not plan:
+        return False
+    from app.agent_loop_lib.core.tokens import count_tokens
+    from app.agents.chat_modes.private_history import recent_history_messages
+
+    max_tokens, keep = plan
+    profile = turn_profile(context)
+    if int(context.tool_state.get(HISTORY_TOKENS_STATE_KEY) or 0) <= max_tokens:
+        return False
+    messages = recent_history_messages(
+        context.previous_conversations or [],
+        history_tokens=profile.budget.history_tokens, history_low_tokens=profile.budget.history_low_tokens,
+        max_tokens=max_tokens, keep_last=keep, count=count_tokens,
+    )
+    await _seed(agent, context, messages)
+    logger.info("history_shrunk_for_read.private", extra={"run_id": context.run_id, "messages": len(messages)})
+    return True
+
+
+async def restore_history(agent: Agent | None, context: AgentContext) -> None:
+    """The history `seed_private_history` seeds, back after a read that did not happen."""
+    if agent is not None:
+        await seed_private_history(agent, context, turn_profile(context))
+
+
+async def _seed(agent: Agent, context: AgentContext, messages: list[Any]) -> None:
+    from app.agent_loop_lib.context.manager import ContextManager
+    from app.agent_loop_lib.core.tokens import count_tokens
+
+    manager = ContextManager()
+    for message in messages:
+        await manager.add(message)
+    agent.seed_context(manager)
+    context.tool_state[HISTORY_TOKENS_STATE_KEY] = count_tokens(messages)
 
 
 def fetch_tokens_left(context: AgentContext | Any, *, whole: bool = False) -> int | None:  # noqa: ANN401
@@ -280,20 +362,13 @@ def with_partial_note(context: AgentContext | Any, text: str) -> str:  # noqa: A
 async def seed_private_history(agent: Agent, context: AgentContext, profile: ChatProfile) -> int:
     """Seeds the agent with the earlier turns as a Private mode replays them: questions and answers only
     (`private_history`)."""
-    from app.agent_loop_lib.context.manager import ContextManager
     from app.agents.chat_modes.private_history import private_history_messages
 
     messages = private_history_messages(
         context.previous_conversations or [],
         history_tokens=profile.budget.history_tokens, history_low_tokens=profile.budget.history_low_tokens,
     )
-    from app.agent_loop_lib.core.tokens import count_tokens
-
-    manager = ContextManager()
-    for message in messages:
-        await manager.add(message)
-    agent.seed_context(manager)
-    context.tool_state[HISTORY_TOKENS_STATE_KEY] = count_tokens(messages)
+    await _seed(agent, context, messages)
     logger.info(
         "history_seeded.private",
         extra={"run_id": context.run_id, "rows": len(context.previous_conversations or []), "messages": len(messages)},
@@ -304,7 +379,9 @@ async def seed_private_history(agent: Agent, context: AgentContext, profile: Cha
 __all__ = [
     "FETCH_SPENT_STATE_KEY", "HISTORY_TOKENS_STATE_KEY", "MESSAGE_BUDGET_STATE_KEY", "PARTIAL_ANSWER_NOTE",
     "PARTIAL_EVIDENCE_STATE_KEY", "PARTIAL_READ_STATE_KEY", "PLACED_TOKENS_STATE_KEY", "PROFILE_STATE_KEY",
-    "SHOWN_STATE_KEY", "WHOLE_READ_FALLBACK_STATE_KEY", "WHOLE_READ_TARGET_STATE_KEY",
-    "answered_from_part", "evidence_share", "fetch_chars_within", "fetch_tokens_left", "note_fetch_spent", "private_stream_text",
-    "record_ids_for_refs", "seed_private_history", "shown_record_ids", "turn_profile", "whole_fetch_tokens", "whole_read_room", "with_partial_note",
+    "SHOWN_STATE_KEY", "WHOLE_READ_FALLBACK_STATE_KEY", "WHOLE_READ_HISTORY_STATE_KEY", "WHOLE_READ_SHARE",
+    "WHOLE_READ_TARGET_STATE_KEY", "answered_from_part", "evidence_ref_of_records", "evidence_share",
+    "fetch_chars_within", "fetch_tokens_left", "fixed_tool_turn", "history_for_read", "note_fetch_spent",
+    "private_stream_text", "record_ids_for_refs", "restore_history", "seed_private_history", "shown_record_ids",
+    "shrink_history_for_read", "turn_profile", "whole_fetch_tokens", "whole_read_room", "with_partial_note",
 ]

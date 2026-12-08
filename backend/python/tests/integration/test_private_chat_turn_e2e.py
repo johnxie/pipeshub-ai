@@ -1156,11 +1156,14 @@ class TestAReadOnlyWhereItFits:
         human = _humans(model.calls[0])[-1]
         assert _RecordingGate.asked == [] and human.endswith(WHOLE_DOCUMENT_HINT)
 
-    async def test_no_room_for_a_useful_read_means_no_read(self) -> None:
+    async def test_no_room_for_a_useful_read_even_with_the_least_history_means_no_read(self) -> None:
         from app.agents.chat_modes.setup import WHOLE_DOCUMENT_HINT
 
+        # A question of about 700 tokens beside 470-token passages and the last exchange: room for the evidence, not
+        # for a read of at least an ordinary fetch.
+        question = self.SUMMARY + " Include every owner, due date and evidence item, " * 60
         model = _Model()
-        await _turn({"query": self.SUMMARY, "chatMode": "internal_search",
+        await _turn({"query": question, "chatMode": "internal_search",
                      "previousConversations": TestARealSizedCpuTurn()._history()}, model,
                     prefetch=_sized_prefetch("AAAAAAAA", 260))
         human = _humans(model.calls[0])[-1]
@@ -1199,3 +1202,83 @@ def _sized_prefetch_three(order: str, words: int) -> Any:  # noqa: ANN401
                               is_empty=False, ranked_results=units)
 
     return prefetch
+
+
+def _three_exchanges() -> list[dict[str, Any]]:
+    """Three earlier exchanges at the history cap, the last one a whole read of the plan."""
+    per = (CPU.history_tokens - 60) // 3
+    answer = ("The plan lists each action with its owner, its due date and the evidence it needs. " * 80)[: per * 4]
+    return [
+        {"role": "user_query", "content": "What is the audit about?"}, {"role": "bot_response", "content": "OLDEST " + answer},
+        {"role": "user_query", "content": "Who wrote it?"}, {"role": "bot_response", "content": "MIDDLE " + answer},
+        {"role": "user_query", "content": "Summarize the management action plan."},
+        {"role": "bot_response", "content": "LATEST " + answer},
+    ]
+
+
+class TestTheHistoryGivesWayForTheRead:
+    """With the history at its cap, a server read still happens: older turns give way (oldest first), the last
+    exchange stays whole (the last two when the request leans on the conversation), and the evidence keeps what it
+    must. A turn that does not read replays its history unchanged."""
+
+    @pytest.fixture(autouse=True)
+    def _gate(self) -> Any:  # noqa: ANN401
+        _RecordingGate.asked = []
+        with patch("app.utils.fetch_full_record.RecordReadGate", _RecordingGate):
+            yield
+
+    # Records of about 3,400 tokens: past one read, within twice it, so the read is in order and fills its room.
+    @pytest.mark.parametrize(("words", "items"), [(70, 25), (180, 10), (260, 7)])
+    async def test_a_read_at_the_history_cap(self, words: int, items: int, record_property: Any) -> None:  # noqa: ANN401
+        from app.agents.chat_modes.setup import WHOLE_READ_NOTE
+
+        model = _Model()
+        await _turn({"query": "List every action in the internal audit report.", "chatMode": "internal_search",
+                     "previousConversations": _three_exchanges()}, model,
+                    prefetch=_sized_prefetch("BBBBBBBA", words, items=items))
+        call = model.calls[0]
+        human = _humans(call)[-1]
+        read = human.split(WHOLE_READ_NOTE)[1] if WHOLE_READ_NOTE in human else ""
+        size = _prompt_tokens(call, model.tool_dicts[0])
+        record_property("read_tokens", estimate_tokens(read))
+        record_property("prompt_tokens", size)
+        assert _RecordingGate.asked == [["rec-audit-0010"]] and len(model.calls) == 1
+        # The read is cut at whole blocks of 140-470 tokens; its room is what the history gave up.
+        assert estimate_tokens(read) >= 500
+        assert size <= CPU.max_prompt_tokens
+        replayed = [_text(m) for m in call if m.type == "ai"]
+        assert replayed and replayed[-1].startswith("LATEST"), "the last exchange stays whole"
+        assert not any(r.startswith("OLDEST") for r in replayed), "the oldest turn gave way first"
+        assert human.split(WHOLE_READ_NOTE)[0].count("<doc id=") >= 1
+
+    async def test_a_follow_up_that_leans_on_the_conversation_keeps_the_last_two_exchanges(self) -> None:
+        model = _Model()
+        await _turn({"query": "And list every finding in that report too.", "chatMode": "internal_search",
+                     "previousConversations": _three_exchanges()}, model,
+                    prefetch=_sized_prefetch("BBBBBBBA", 180, items=300))
+        replayed = [_text(m) for m in model.calls[0] if m.type == "ai"]
+        assert [r.split(" ", 1)[0] for r in replayed][-2:] == ["MIDDLE", "LATEST"]
+
+    async def test_a_follow_up_without_a_read_replays_the_whole_history(self) -> None:
+        model = _Model()
+        await _turn({"query": "And what about section 3?", "chatMode": "internal_search",
+                     "previousConversations": _three_exchanges()}, model,
+                    prefetch=_sized_prefetch("AAAAAAAA", 180, items=300))
+        replayed = [_text(m).split(" ", 1)[0] for m in model.calls[0] if m.type == "ai"]
+        assert _RecordingGate.asked == [] and replayed == ["OLDEST", "MIDDLE", "LATEST"]
+
+    async def test_a_denied_read_gets_its_history_back(self) -> None:
+        class _Denied(_RecordingGate):
+            async def decide_grants(self, ids: list[str]) -> dict[str, Any]:
+                from harness_core.knowledge.publications import ReadGrant
+
+                _RecordingGate.asked.append(list(ids))
+                return {rid: ReadGrant("denied") for rid in ids}
+
+        model = _Model()
+        with patch("app.utils.fetch_full_record.RecordReadGate", _Denied):
+            await _turn({"query": "List every action in the internal audit report.", "chatMode": "internal_search",
+                         "previousConversations": _three_exchanges()}, model,
+                        prefetch=_sized_prefetch("BBBBBBBA", 180, items=300))
+        replayed = [_text(m).split(" ", 1)[0] for m in model.calls[0] if m.type == "ai"]
+        assert _RecordingGate.asked and replayed == ["OLDEST", "MIDDLE", "LATEST"]

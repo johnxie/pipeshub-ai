@@ -44,7 +44,7 @@ from app.agents.agent_loop.knowledge_graph_policy import (
     entity_tools_granted,
 )
 from app.agents.agent_loop.period_summary import timeline_replaces_prefetch
-from app.agents.agent_loop.private_turn import turn_profile
+from app.agents.agent_loop.private_turn import HISTORY_TOKENS_STATE_KEY, turn_profile
 from app.agents.chat_modes.attachments import ResolvedAttachments, resolve_attachments
 from app.agents.chat_modes.custom_instructions import resolve_custom_instructions
 from app.agents.chat_modes.evidence import (
@@ -919,7 +919,7 @@ def _read_turn_order(
     return [*lead, *rest], len(lead)
 
 
-async def read_whole_target(context: AgentContext, goal: Goal, *, log: logging.Logger) -> None:
+async def read_whole_target(context: AgentContext, goal: Goal, *, log: logging.Logger, agent: Any = None) -> None:  # noqa: ANN401
     """Reads the record `_apply_private_prefetch` chose for a whole-document request into the person's message, so
     the first model call has it and no tool round-trip is needed: the same read as the model's ``mode="full"``
     fetch (the asker's access checked again, in order or ranked, within the turn's room, the "record continues"
@@ -931,13 +931,18 @@ async def read_whole_target(context: AgentContext, goal: Goal, *, log: logging.L
     )
     from app.agents.agent_loop.private_turn import (
         WHOLE_READ_FALLBACK_STATE_KEY,
+        WHOLE_READ_HISTORY_STATE_KEY,
         WHOLE_READ_TARGET_STATE_KEY,
+        restore_history,
+        shrink_history_for_read,
     )
 
     state = context.tool_state
     record_id = state.pop(WHOLE_READ_TARGET_STATE_KEY, None)
     if not record_id:
+        state.pop(WHOLE_READ_HISTORY_STATE_KEY, None)
         return
+    shrunk = await shrink_history_for_read(agent, context)
     read = None
     try:
         output, mapper = await execute_fetch_record(
@@ -959,6 +964,8 @@ async def read_whole_target(context: AgentContext, goal: Goal, *, log: logging.L
         if fallback is not None:
             # No read: the evidence is what an ordinary turn shows, not the share it gave up for the read.
             _restore_ordinary_evidence(context, goal, fallback)
+        if shrunk:
+            await restore_history(agent, context)
     goal.attachment_text = f"{goal.attachment_text}\n\n{part}" if goal.attachment_text else part
     log.debug("prefetch.private whole_read=%s", bool(read))
 
@@ -995,11 +1002,17 @@ def _evidence_message(notes: list[str], passages: list[ShownPassage], hint: str)
 def _read_fits(
     context: AgentContext, goal: Goal, notes: list[str], ordered: list[dict[str, Any]], lead: int,
     records: Mapping[str, Any], mapper: CitationRefMapper, ordinary: int | None,
-) -> bool:
+) -> tuple[int, int] | None | bool:
     """Whether a server read is worth its place: the passages that must stay beside it fit an ordinary turn's
-    evidence, and the room they leave the read is at least an ordinary fetch (`whole_read_room`). Measured on a copy
-    of the mapper, so no id is minted for a turn that will not read."""
-    from app.agents.agent_loop.private_turn import evidence_share, whole_read_room
+    evidence, and the room left for the read, once the history keeps only what it must (`history_for_read`), is at
+    least an ordinary fetch. Returns the history plan for `shrink_history_for_read` (tokens, turns kept), True when
+    the history need not give way, or False. Measured on a copy of the mapper, so no id is minted for a turn that
+    will not read."""
+    from app.agents.agent_loop.private_turn import (
+        evidence_share,
+        history_for_read,
+        whole_read_room,
+    )
     from app.ai_mode.tokens import estimate_tokens
 
     must = passages_from_units(ordered[:lead], records, mapper.copy(), max_tokens=None)
@@ -1010,8 +1023,13 @@ def _read_fits(
         ordered, records, mapper.copy(), max_tokens=share, first_max_tokens=ordinary, keep=lead, trim_first=True,
     )
     placed = estimate_tokens(goal.request_text()) + estimate_tokens(_evidence_message(notes, shown, ""))
-    room = whole_read_room(context, placed)
-    return room is None or room >= (turn_profile(context).budget.fetch_tokens or 0)
+    seeded = int(context.tool_state.get(HISTORY_TOKENS_STATE_KEY) or 0)
+    plan = history_for_read(context, goal.request_text(), placed)
+    history = min(seeded, plan[0]) if plan else seeded
+    room = whole_read_room(context, placed, history)
+    if room is not None and room < (turn_profile(context).budget.fetch_tokens or 0):
+        return False
+    return (plan[0], plan[1]) if plan and plan[0] < seeded else True
 
 
 def _shows_part(context: AgentContext, passages: list[ShownPassage], mapper: CitationRefMapper) -> bool:
@@ -1036,6 +1054,7 @@ def _apply_private_prefetch(
         PLACED_TOKENS_STATE_KEY,
         SHOWN_STATE_KEY,
         WHOLE_READ_FALLBACK_STATE_KEY,
+        WHOLE_READ_HISTORY_STATE_KEY,
         WHOLE_READ_TARGET_STATE_KEY,
         evidence_share,
         fixed_tool_turn,
@@ -1054,6 +1073,7 @@ def _apply_private_prefetch(
     mapper = CitationRefMapper()
     fixed_tools = fixed_tool_turn(context)
     target = None
+    history_plan: tuple[int, int] | None = None
     fallback: dict[str, Any] | None = None
     if prefetch_result is not None and not prefetch_result.is_empty:
         mapper = context.tool_state.get("citation_ref_mapper") or prefetch_result.citation_ref_mapper
@@ -1071,9 +1091,11 @@ def _apply_private_prefetch(
             ))
             named = _named_records(goal.request_text(), titles)
             ordered, lead = _read_turn_order(units, target, ordinary_count, named)
-            target = _read_fits(context, goal, notes, ordered, lead, records, mapper, ordinary) and target
-            if not target:
-                ordered, lead = units, 1
+            fits = _read_fits(context, goal, notes, ordered, lead, records, mapper, ordinary)
+            if not fits:
+                target, ordered, lead = None, units, 1
+            elif isinstance(fits, tuple):
+                history_plan = fits
         share = evidence_share(context, goal.request_text(), whole_read=True) if target else ordinary
         # The passages that must show (at least one; beside a read, the best of every large record) fit first; the
         # read takes what is left.
@@ -1108,6 +1130,9 @@ def _apply_private_prefetch(
     shown = _evidence_message(notes, passages, hint)
     if target and fallback is not None and context.tool_state.get(WHOLE_READ_TARGET_STATE_KEY):
         context.tool_state[WHOLE_READ_FALLBACK_STATE_KEY] = {**fallback, "shown": shown}
+        if history_plan:
+            # The history gives way for the read (`shrink_history_for_read`), never the evidence.
+            context.tool_state[WHOLE_READ_HISTORY_STATE_KEY] = history_plan
     if fixed_tools:
         context.tool_state[PLACED_TOKENS_STATE_KEY] = estimate_tokens(goal.request_text()) + estimate_tokens(shown)
     if shown:
