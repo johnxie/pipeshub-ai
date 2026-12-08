@@ -403,7 +403,7 @@ class TestFetchByRef:
         assert positions == sorted(positions), "the record is read from its start, in order"
         assert re.search(rf"\[record continues; \d+ of {len(_PLAN_ITEMS)} sections shown\]", fetched)
         answer = events["RUN_FINISHED"][0]["result"]["answer"]
-        assert answer.rstrip().endswith(PARTIAL_ANSWER_NOTE)
+        assert answer.rstrip().splitlines()[-1].startswith(PARTIAL_ANSWER_NOTE)
 
 
     async def test_a_list_request_whose_record_cannot_be_read_is_told_to_fetch_and_its_answer_says_it_is_partial(
@@ -417,7 +417,7 @@ class TestFetchByRef:
                               "chatMode": "internal_search"}, model, prefetch=_plan_prefetch)
         assert _humans(model.calls[0])[-1].endswith(WHOLE_DOCUMENT_HINT)
         assert len(model.calls) == 1, "the model answered without a fetch"
-        assert events["RUN_FINISHED"][0]["result"]["answer"].rstrip().endswith(PARTIAL_ANSWER_NOTE)
+        assert events["RUN_FINISHED"][0]["result"]["answer"].rstrip().splitlines()[-1].startswith(PARTIAL_ANSWER_NOTE)
 
     async def test_an_ordinary_question_gets_no_hint_and_no_note(self) -> None:
         from app.agents.agent_loop.private_turn import PARTIAL_ANSWER_NOTE
@@ -520,7 +520,7 @@ class TestTheServerReadsTheOneDocumentAsked:
         assert re.search(rf"\[record continues; \d+ of {len(_PLAN_ITEMS)} sections shown\]", read)
         assert WHOLE_DOCUMENT_HINT not in human
         assert _RecordingGate.asked == [[_PLAN["id"]]], "the asker's access was checked for the read"
-        assert events["RUN_FINISHED"][0]["result"]["answer"].rstrip().endswith(PARTIAL_ANSWER_NOTE)
+        assert events["RUN_FINISHED"][0]["result"]["answer"].rstrip().splitlines()[-1].startswith(PARTIAL_ANSWER_NOTE)
 
     async def test_a_fetch_of_the_record_the_server_read_is_answered_with_one_line(self) -> None:
         from app.agents.actions.knowledge_graph.ops.fetch import REPEAT_WHOLE_READ_NOTE
@@ -1297,3 +1297,36 @@ class TestTheHistoryGivesWayForTheRead:
                         prefetch=_sized_prefetch("BBBBBBBA", 180, items=300))
         replayed = [_text(m).split(" ", 1)[0] for m in model.calls[0] if m.type == "ai"]
         assert _RecordingGate.asked and replayed == ["OLDEST", "MIDDLE", "LATEST"]
+
+
+class TestThePartialAnswerNote:
+    """A whole-document answer read from part of a record ends with the fixed note: the sections read and that a
+    full-document answer needs a GPU AI mode; an answer from the whole record has none."""
+
+    SUMMARY = "Summarize the management action plan."
+
+    @pytest.fixture(autouse=True)
+    def _gate(self) -> Any:  # noqa: ANN401
+        _RecordingGate.asked = []
+        with patch("app.utils.fetch_full_record.RecordReadGate", _RecordingGate):
+            yield
+
+    async def test_a_partial_read_says_how_much_was_read_and_what_a_full_answer_needs(self) -> None:
+        model = _Model()
+        events = await _turn({"query": self.SUMMARY, "chatMode": "internal_search"}, model,
+                             prefetch=_sized_prefetch("AAAAAAAA", 70, items=60))
+        last = events["RUN_FINISHED"][0]["result"]["answer"].rstrip().splitlines()[-1]
+        assert _RecordingGate.asked == [["rec-plan-0009"]]
+        assert re.fullmatch(
+            r"_This answer covers only the parts of the document that were read \(\d+ of 60 sections\)\. "
+            r"A full-document answer for a long file needs a GPU AI mode\._", last,
+        ), last
+
+    async def test_an_answer_from_the_whole_record_has_no_note(self) -> None:
+        from app.agents.agent_loop.private_turn import PARTIAL_ANSWER_NOTE
+
+        model = _Model()
+        events = await _turn({"query": self.SUMMARY, "chatMode": "internal_search"}, model,
+                             prefetch=_sized_prefetch("AAAAAAAA", 70, items=6))
+        assert _RecordingGate.asked == [["rec-plan-0009"]], "the whole record was read"
+        assert PARTIAL_ANSWER_NOTE not in events["RUN_FINISHED"][0]["result"]["answer"]

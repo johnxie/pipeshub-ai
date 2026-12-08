@@ -1032,15 +1032,21 @@ def _read_fits(
     return (plan[0], plan[1]) if plan and plan[0] < seeded else True
 
 
-def _shows_part(context: AgentContext, passages: list[ShownPassage], mapper: CitationRefMapper) -> bool:
-    """Whether the passages shown leave out blocks of a record they come from (`analyze_coverage`); a record whose
-    blocks are not known counts as whole, so no note is added on a guess."""
+def _shown_coverage(
+    context: AgentContext, passages: list[ShownPassage], mapper: CitationRefMapper,
+) -> dict[str, tuple[int, int]]:
+    """For each record the passages come from, how many of its blocks they show and how many it has
+    (`analyze_coverage`); a record whose blocks are not known is left out, so no note is added on a guess."""
     from app.modules.agents.record_escalation import analyze_coverage
 
     urls = {mapper.ref_to_url.get(p.ref) for p in passages}
     shown = [u for u in context.tool_state.get("final_results") or () if u.get("block_web_url") in urls]
-    coverage = analyze_coverage(shown, context.tool_state.get("virtual_record_id_to_result") or {})
-    return any(held < total for held, total in coverage.values())
+    return analyze_coverage(shown, context.tool_state.get("virtual_record_id_to_result") or {})
+
+
+def _shows_part(context: AgentContext, passages: list[ShownPassage], mapper: CitationRefMapper) -> bool:
+    """Whether the passages shown leave out blocks of a record they come from (`_shown_coverage`)."""
+    return any(held < total for held, total in _shown_coverage(context, passages, mapper).values())
 
 
 def _apply_private_prefetch(
@@ -1058,6 +1064,7 @@ def _apply_private_prefetch(
         WHOLE_READ_TARGET_STATE_KEY,
         evidence_share,
         fixed_tool_turn,
+        note_partial_coverage,
     )
     from app.ai_mode.tokens import estimate_tokens
     from app.modules.agents.qna.chat_state import remember_shown_results
@@ -1123,6 +1130,12 @@ def _apply_private_prefetch(
         # A list or summary request shown only parts of its documents: the passages read like an answer and are not.
         # With one clear target the server reads it (`read_whole_target`); otherwise the model is told to.
         context.tool_state[PARTIAL_EVIDENCE_STATE_KEY] = True
+        # The note counts the sections of the record the evidence leads with.
+        coverage = _shown_coverage(context, passages, mapper)
+        first = _unit_records([u for u in context.tool_state.get("final_results") or ()
+                               if u.get("block_web_url") == mapper.ref_to_url.get(passages[0].ref)])
+        if first and first[0] in coverage:
+            note_partial_coverage(context, *coverage[first[0]])
         if target:
             context.tool_state[WHOLE_READ_TARGET_STATE_KEY] = target
         else:

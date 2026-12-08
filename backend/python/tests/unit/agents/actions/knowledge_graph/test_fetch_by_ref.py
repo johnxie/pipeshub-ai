@@ -229,38 +229,79 @@ class TestAWholeRecordRead:
 
 
 class TestTheAnswerSaysItIsPartial:
-    def _context(self, *, partial: bool = True, profile: Any = None) -> Any:  # noqa: ANN401
+    """A compact-profile answer resting on part of a document it needed whole ends with one fixed sentence: the parts
+    read (N of M sections when known) and what a full-document answer needs (a GPU mode on cpu, a larger model on
+    gpu_small). No model call, no record content; cloud and the standard profile never get it."""
+
+    GPU = "A full-document answer for a long file needs a GPU AI mode._"
+
+    def _context(self, *, partial: bool = True, profile: Any = None, coverage: tuple[int, int] | None = None) -> Any:  # noqa: ANN401
+        from app.agents.agent_loop.private_turn import PARTIAL_COVERAGE_STATE_KEY
+
         context = _context()
         context.tool_state[PROFILE_STATE_KEY] = profile or _cpu()
         if partial:
             context.tool_state[PARTIAL_READ_STATE_KEY] = True
+        if coverage:
+            context.tool_state[PARTIAL_COVERAGE_STATE_KEY] = coverage
         return context
 
-    def test_a_note_is_added_when_the_model_did_not_say_so(self) -> None:
+    def test_the_note_says_what_was_read_and_that_a_full_answer_needs_a_gpu_mode(self) -> None:
         answer = "1. Rotate certificates [source](ref1)\n2. Patch firmware [source](ref1)"
-        assert with_partial_note(self._context(), answer) == f"{answer}\n\n{PARTIAL_ANSWER_NOTE}"
+        noted = with_partial_note(self._context(coverage=(12, 40)), answer)
+        assert noted == (
+            f"{answer}\n\n_This answer covers only the parts of the document that were read (12 of 40 sections). "
+            "A full-document answer for a long file needs a GPU AI mode._"
+        )
+
+    def test_without_counts_it_still_says_both(self) -> None:
+        noted = with_partial_note(self._context(), "A, B.")
+        assert noted == f"A, B.\n\n{PARTIAL_ANSWER_NOTE}. {self.GPU}"
+
+    def test_gpu_small_needs_a_larger_model(self) -> None:
+        from dataclasses import replace
+
+        from app.agents.chat_modes.private_mode import ChatProfile
+        from app.ai_mode.contract import load_contract
+        from app.ai_mode.resolver import ResolvedMode
+
+        contract = load_contract()
+        small = ChatProfile(
+            ResolvedMode("gpu_small", contract.policy("gpu_small"), "stored", False, None, contract.version, {}),
+            replace(STARTING_BUDGETS["gpu_small"]),
+        )
+        noted = with_partial_note(self._context(profile=small, coverage=(3, 9)), "A, B.")
+        assert noted.endswith("(3 of 9 sections). A full-document answer for a long file needs a larger model._")
 
     @pytest.mark.parametrize("answer", [
         "These are only part of the list: A, B.",
-        "The document continues past what I could read. A, B.",
         "A partial list: A, B.",
-        "This is not the complete register: A, B.",
     ])
-    def test_an_answer_that_says_so_is_left_alone(self, answer: str) -> None:
-        assert with_partial_note(self._context(), answer) == answer
+    def test_the_note_is_added_even_when_the_model_says_it_is_partial(self, answer: str) -> None:
+        # Only the note says what a full answer needs.
+        assert with_partial_note(self._context(), answer).endswith(self.GPU)
 
     def test_a_whole_document_request_answered_from_parts_without_a_fetch_gets_the_note(self) -> None:
         context = self._context(partial=False)
         context.tool_state[PARTIAL_EVIDENCE_STATE_KEY] = True
-        assert with_partial_note(context, "A, B.") == f"A, B.\n\n{PARTIAL_ANSWER_NOTE}"
+        assert with_partial_note(context, "A, B.").endswith(self.GPU)
         # A fetch that read on decides instead: whole, no note; cut short, PARTIAL_READ_STATE_KEY.
         context.tool_state[FETCH_SPENT_STATE_KEY] = 120
         assert with_partial_note(context, "A, B.") == "A, B."
 
-    def test_nothing_is_added_without_a_cut_read_or_in_cloud(self) -> None:
+    def test_nothing_is_added_without_a_cut_read_or_off_the_compact_profiles(self) -> None:
+        from app.agents.chat_modes.private_mode import ChatProfile
+        from app.ai_mode.contract import load_contract
+        from app.ai_mode.resolver import ResolvedMode
+
         assert with_partial_note(self._context(partial=False), "A, B.") == "A, B."
-        cloud = self._context(profile=CLOUD_PROFILE)
-        assert with_partial_note(cloud, "A, B.") == "A, B."
+        assert with_partial_note(self._context(profile=CLOUD_PROFILE), "A, B.") == "A, B."
+        contract = load_contract()
+        large = ChatProfile(
+            ResolvedMode("gpu_large", contract.policy("gpu_large"), "stored", False, None, contract.version, {}),
+            STARTING_BUDGETS["gpu_large"],
+        )
+        assert with_partial_note(self._context(profile=large), "A, B.") == "A, B."
         assert with_partial_note(self._context(), "") == ""
 
 

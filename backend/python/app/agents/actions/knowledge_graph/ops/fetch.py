@@ -294,19 +294,24 @@ def _private_selection(context: "AgentContext", record: dict[str, Any]) -> dict[
     return {"first": shown, "opening_share": 0.0, "headings_after_hits": True}
 
 
-def _showing_note(record: dict[str, Any], outcome: Any, *, whole: bool = False) -> str:  # noqa: ANN401 - RecordRenderOutcome
-    """The one line a Private-mode fetch adds when it showed part of a record: how many of its sections, and for a
-    read of the whole record in order, that the record continues."""
+def _section_counts(record: dict[str, Any], outcome: Any) -> tuple[int, int]:  # noqa: ANN401 - RecordRenderOutcome
+    """How many of a record's sections (its top-level blocks) a render showed, and how many it has."""
     containers = record.get("block_containers") or {}
     sections = {
         b.get("index", 0)
         for b in (containers.get("blocks") or [])
         if isinstance(b, dict) and b.get("parent_block_index") is None
     }
-    shown = len(sections & set(outcome.shown_blocks))
-    if shown >= len(sections):
+    return len(sections & set(outcome.shown_blocks)), len(sections)
+
+
+def _showing_note(record: dict[str, Any], outcome: Any, *, whole: bool = False) -> str:  # noqa: ANN401 - RecordRenderOutcome
+    """The one line a Private-mode fetch adds when it showed part of a record: how many of its sections, and for a
+    read of the whole record in order, that the record continues."""
+    shown, total = _section_counts(record, outcome)
+    if shown >= total:
         return ""
-    return (_CONTINUES_FORMAT if whole else _SHOWING_FORMAT).format(shown=shown, total=len(sections))
+    return (_CONTINUES_FORMAT if whole else _SHOWING_FORMAT).format(shown=shown, total=total)
 
 
 async def execute_fetch_record(
@@ -405,6 +410,7 @@ async def _execute_fetch_record(
         fetch_chars_within,
         fetch_tokens_left,
         note_fetch_spent,
+        note_partial_coverage,
         record_ids_for_refs,
         turn_profile,
         whole_fetch_tokens,
@@ -728,6 +734,7 @@ async def _execute_fetch_record(
                 note = _showing_note(record, outcome, whole=wants_everything)
                 if note and wants_everything:
                     context.tool_state[PARTIAL_READ_STATE_KEY] = True
+                    note_partial_coverage(context, *_section_counts(record, outcome))
                 rendered += note
             parts.append(rendered)
 

@@ -350,15 +350,23 @@ def private_stream_text(context: AgentContext | Any, text: str, *, final: bool) 
     return accept_turn_citations(text if final else settled_for_stream(text), mapper, state.get(SHOWN_STATE_KEY) or ())[0]
 
 
-PARTIAL_ANSWER_NOTE: Final = (
-    "_This answer covers only part of the document: it is too long to read whole in this AI mode._"
+# The note a compact-profile answer gets when it rests on part of a document it needed whole: fixed text, the only
+# variables the section counts and the mode the full document needs, so it can be translated and holds no content.
+PARTIAL_ANSWER_NOTE: Final = "_This answer covers only the parts of the document that were read"
+_PARTIAL_NOTE_COUNTED: Final = (
+    PARTIAL_ANSWER_NOTE + " ({shown} of {total} sections). A full-document answer for a long file needs {needs}._"
 )
-# Words an answer uses when it already says it covers part of a document.
-_SAYS_PARTIAL_RE: Final = re.compile(
-    r"\b(?:only (?:a |the )?(?:part|parts|portion|some|first)|partial(?:ly)?|incomplete|"
-    r"not (?:the )?(?:whole|entire|full|complete)|(?:record|document) continues)\b",
-    re.IGNORECASE,
-)
+_PARTIAL_NOTE: Final = PARTIAL_ANSWER_NOTE + ". A full-document answer for a long file needs {needs}._"
+# What a full-document answer needs, by the profile the turn runs: cpu's compact needs a GPU mode, gpu_small's
+# compact_plus a larger model.
+_NEEDS: Final = {"compact": "a GPU AI mode", "compact_plus": "a larger model"}
+# The sections of the record a partial answer was read from, shown and in all (`note_partial_coverage`).
+PARTIAL_COVERAGE_STATE_KEY: Final = "private_partial_coverage"
+
+
+def note_partial_coverage(context: AgentContext | Any, shown: int, total: int) -> None:  # noqa: ANN401
+    """Records how much of the record a whole-document answer rests on, for the note (`with_partial_note`)."""
+    context.tool_state[PARTIAL_COVERAGE_STATE_KEY] = (int(shown), int(total))
 
 
 def answered_from_part(context: AgentContext | Any) -> bool:  # noqa: ANN401
@@ -370,14 +378,23 @@ def answered_from_part(context: AgentContext | Any) -> bool:  # noqa: ANN401
     return bool(state.get(PARTIAL_EVIDENCE_STATE_KEY)) and not state.get(FETCH_SPENT_STATE_KEY)
 
 
+def partial_answer_note(context: AgentContext | Any) -> str:  # noqa: ANN401
+    """The fixed note: the parts read (N of M sections when known) and what a full-document answer needs."""
+    state = getattr(context, "tool_state", None) or {}
+    needs = _NEEDS.get(turn_profile(context).prompt_profile, _NEEDS["compact"])
+    counts = state.get(PARTIAL_COVERAGE_STATE_KEY)
+    if counts and counts[1] > counts[0]:
+        return _PARTIAL_NOTE_COUNTED.format(shown=counts[0], total=counts[1], needs=needs)
+    return _PARTIAL_NOTE.format(needs=needs)
+
+
 def with_partial_note(context: AgentContext | Any, text: str) -> str:  # noqa: ANN401
-    """``text``, with a fixed note when it rests on part of a document it needed whole (`answered_from_part`) and
-    does not say so. Unchanged outside a Private mode."""
-    if not text.strip() or not turn_profile(context).private or not answered_from_part(context):
+    """``text``, with the fixed note (`partial_answer_note`) when it rests on part of a document it needed whole
+    (`answered_from_part`), whatever the model wrote: only the note says what a full answer needs. Only on a
+    fixed-tool Private turn; cloud and the standard profile are unchanged."""
+    if not text.strip() or not fixed_tool_turn(context) or not answered_from_part(context):
         return text
-    if _SAYS_PARTIAL_RE.search(text):
-        return text
-    return f"{text.rstrip()}\n\n{PARTIAL_ANSWER_NOTE}"
+    return f"{text.rstrip()}\n\n{partial_answer_note(context)}"
 
 
 async def seed_private_history(agent: Agent, context: AgentContext, profile: ChatProfile) -> int:
@@ -399,6 +416,7 @@ async def seed_private_history(agent: Agent, context: AgentContext, profile: Cha
 
 __all__ = [
     "FETCH_SPENT_STATE_KEY", "HISTORY_TOKENS_STATE_KEY", "MESSAGE_BUDGET_STATE_KEY", "PARTIAL_ANSWER_NOTE",
+    "PARTIAL_COVERAGE_STATE_KEY", "note_partial_coverage", "partial_answer_note",
     "PARTIAL_EVIDENCE_STATE_KEY", "PARTIAL_READ_STATE_KEY", "PLACED_TOKENS_STATE_KEY", "PROFILE_STATE_KEY",
     "SHOWN_STATE_KEY", "WHOLE_READ_FALLBACK_STATE_KEY", "WHOLE_READ_HISTORY_STATE_KEY", "WHOLE_READ_SHARE",
     "WHOLE_READ_TARGET_STATE_KEY", "answered_from_part", "evidence_ref_of_records", "evidence_share",
