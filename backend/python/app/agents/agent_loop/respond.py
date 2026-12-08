@@ -87,6 +87,7 @@ from app.telemetry.event_buffer import record_event
 from app.telemetry.identity import domain_from_email
 from app.telemetry.modules.activity_metrics import record_service_activity
 from app.utils.citations import normalize_citations_and_chunks
+from app.utils.diff_blocks import repair_diff_blocks
 from app.utils.error_class import failure_reason
 from app.utils.log_redaction import redact_error_for_log
 from app.utils.streaming import parse_confidence_from_answer
@@ -409,6 +410,8 @@ class AnswerFinalizer:
         prior_web_records = self._collector.web_records
 
         clean_output, trailer_confidence = parse_confidence_from_answer(agent_output)
+        # Every text part, the saved message and the complete event are built from clean_output.
+        clean_output = repair_diff_blocks(clean_output)
         from app.agents.agent_loop.private_turn import with_partial_note
 
         # A whole-record read cut by the mode's budget: the answer says it covers part, whatever the model wrote.
@@ -576,6 +579,7 @@ class AnswerFinalizer:
         prior_web_records = self._collector.web_records
 
         clean_output, _ = parse_confidence_from_answer(streamed_answer)
+        clean_output = repair_diff_blocks(clean_output)  # a diff closed before the stop is saved as it was shown
         completion_data: dict[str, Any] = {"status": "stopped"}
         # No answer text yet: the last text streamed was narration before a tool call, and stays.
         self._attach_parts(completion_data, final_text=clean_output, append=not clean_output)
