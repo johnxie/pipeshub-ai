@@ -25,10 +25,10 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from app import platform_events
 from app.services.graph_db.postgres import access as access_sql
 from app.services.graph_db.postgres.kg import drainer, flush, net
 from app.services.graph_db.postgres.kg.listing import held_elsewhere
-from app.telemetry.backend import METRICS_BACKEND
 from app.utils.env_utils import env_int
 from app.utils.threaded import to_thread_in
 
@@ -53,11 +53,6 @@ CHUNK = 10_000
 # about 210,000). An answer past the cap is read, not kept.
 LITERAL_CACHE_MAX = 300_000
 
-LITERAL_CACHE = METRICS_BACKEND.counter("pipeshub_kg_literal_cache_total", "Literals a class verdict needed, by where their answer came from (hit: kept for the epoch; shared: kept by "
-                                         "a read of the same epoch this one waited for; miss: read), and answers read but not kept because the cache is full (full)", ["result"])
-LITERAL_CACHE_SIZE = METRICS_BACKEND.gauge("pipeshub_kg_literal_cache_entries", "Literals this process keeps, every org", [])
-ANSWERS = METRICS_BACKEND.counter("pipeshub_kg_read_nodes_total", "Nodes an access check decided, by who answered", ["answer"])
-FALLBACKS = METRICS_BACKEND.counter("pipeshub_kg_read_fallback_total", "Nodes (or whole calls) that kg handed to the walk, by reason", ["reason"])
 
 # Every lookup by key below is a seek: the first row at or after the key in the key's unique index (``k >= q.k ORDER BY k LIMIT 1``), kept only when it is the key. Of the org's
 # indexes only that one returns its rows in key order, and PROFILE turns sorts off, so the plan is that index whatever the statistics say. With ``k = q.k`` any index on the org
@@ -147,7 +142,7 @@ class _Literals:
             return False
         kept.update(answers)
         self.by_org[org] = (epoch, kept)
-        LITERAL_CACHE_SIZE.set(value=self.size())
+        platform_events.emit("knowledge_graph.literal_cache.counted", count=self.size())
         return True
 
 
@@ -187,9 +182,9 @@ async def literals(tx: Tx, org: str, lits: list[Any], *, epoch: int | None = Non
         need = [sk for sk in need if sk not in got]
         if spent:
             break
-    LITERAL_CACHE.inc("hit", value=hit)
-    LITERAL_CACHE.inc("shared", value=len(out) - hit)
-    LITERAL_CACHE.inc("miss", value=len(need))
+    platform_events.emit("knowledge_graph.literal_cache.looked_up", result="hit", count=hit)
+    platform_events.emit("knowledge_graph.literal_cache.looked_up", result="shared", count=len(out) - hit)
+    platform_events.emit("knowledge_graph.literal_cache.looked_up", result="miss", count=len(need))
     if not need:
         return out
     mine: tuple[frozenset[int], asyncio.Event, dict[int, tuple[str, bool] | None]] = (frozenset(need), asyncio.Event(), {})
@@ -207,7 +202,7 @@ async def literals(tx: Tx, org: str, lits: list[Any], *, epoch: int | None = Non
             if r["epoch"] == epoch:
                 mine[2].update(got)
                 if not LITERALS_KEPT.keep(org, epoch, got):
-                    LITERAL_CACHE.inc("full", value=len(got))
+                    platform_events.emit("knowledge_graph.literal_cache.looked_up", result="full", count=len(got))
     finally:
         mine[1].set()                                   # answered, or not (a failed read, another epoch): a waiter reads what it still needs itself
         reading = _READING[key]
@@ -273,9 +268,6 @@ async def class_verdicts(tx: Tx, org: str, classes: dict[int, list[list[Any]]], 
 CLASS_CACHE_MAX = env_int("PG_KG_CLASS_CACHE_MAX", 300_000, lo=0)
 # A class document longer than this (characters of JSON) is parsed, and its index built, off the event loop: 2 MB (50,000 classes) took 0.5-1 s of the loop.
 PARSE_INLINE_MAX = 100_000
-CLASS_CACHE = METRICS_BACKEND.counter("pipeshub_kg_class_cache_total", "Connector class reads, by where their index came from (hit: kept for the epoch; miss: read and built), "
-                                       "and indexes built but not kept (stale: read across a write; full: larger than the cap)", ["result"])
-CLASS_CACHE_SIZE = METRICS_BACKEND.gauge("pipeshub_kg_class_cache_clauses", "Clauses of connector classes this process keeps, every connector", [])
 
 
 @dataclass(frozen=True)
@@ -348,10 +340,10 @@ class EpochKept:
     Bounded by ``cap()`` in units of ``size`` (read at each keep, so a test or a setting can change it). Nothing that depends on a viewer, a grant, a membership or a
     connector's state may be kept here: no write mark counts those (kg_0034)."""
 
-    def __init__(self, cap: Callable[[], int], size: Callable[[Any], int], gauge: Any) -> None:  # noqa: ANN401
+    def __init__(self, cap: Callable[[], int], size: Callable[[Any], int], counted: Callable[[int], None]) -> None:
         self.by_key: OrderedDict[Hashable, tuple[int, Any]] = OrderedDict()
         self.used = 0
-        self._cap, self._size, self._gauge = cap, size, gauge
+        self._cap, self._size, self._counted = cap, size, counted   # announces ``used`` after each change
         self._lock = threading.Lock()                          # a process may run more than one event loop, each in its own thread
 
     def at(self, key: Hashable, epoch: int) -> Any:  # noqa: ANN401
@@ -389,16 +381,20 @@ class EpochKept:
             self._drop(next(iter(self.by_key)))
         self.by_key[key] = (epoch, value)
         self.used += size
-        self._gauge.set(value=self.used)
+        self._counted(self.used)
         return True
 
     def _drop(self, key: Hashable) -> None:
         self.used -= self._size(self.by_key.pop(key)[1])
-        self._gauge.set(value=self.used)
+        self._counted(self.used)
+
+
+def _classes_counted(clauses: int) -> None:
+    platform_events.emit("knowledge_graph.class_cache.counted", count=clauses)
 
 
 def _classes_kept() -> EpochKept:
-    return EpochKept(lambda: CLASS_CACHE_MAX, lambda ix: max(ix.clauses, 1), CLASS_CACHE_SIZE)      # a source with no class still takes a place: the cap bounds how many
+    return EpochKept(lambda: CLASS_CACHE_MAX, lambda ix: max(ix.clauses, 1), _classes_counted)      # a source with no class still takes a place: the cap bounds how many
 
 
 CLASSES_KEPT = _classes_kept()
@@ -423,9 +419,9 @@ async def connector_classes(tx: Tx, org: str, app_sk: int, bound: int, *, sorts_
     and built. None when the connector has more than ``bound`` classes. ``sorts_off_held``: the caller's unit already reads with sorts off."""
     epoch = await tx.fetchval(EPOCH, org)
     if (ix := CLASSES_KEPT.at((org, app_sk), epoch)) is not None:
-        CLASS_CACHE.inc("hit")
+        platform_events.emit("knowledge_graph.class_cache.looked_up", result="hit")
         return None if ix.n > bound else ix
-    CLASS_CACHE.inc("miss")
+    platform_events.emit("knowledge_graph.class_cache.looked_up", result="miss")
     # The connector's classes are read in the order of their index with sorts off (as the literals after them are), so the plan is that index whatever the statistics say:
     # with sorts on, statistics that put the organisation at a few classes made it a bitmap read of the organisation's classes, then a sort.
     was = await tx.fetchval(SORTS_OFF) if not sorts_off_held else None
@@ -447,9 +443,9 @@ async def connector_classes(tx: Tx, org: str, app_sk: int, bound: int, *, sorts_
             await tx.fetchval(SORTS_BACK, was)
     ix = await to_thread_in(None, _index, doc, answers) if len(doc) > PARSE_INLINE_MAX else _index(doc, answers)
     if epochs != {epoch}:
-        CLASS_CACHE.inc("stale")                               # a statement saw a write the epoch read did not (read committed): used for this unit only
+        platform_events.emit("knowledge_graph.class_cache.looked_up", result="stale")                               # a statement saw a write the epoch read did not (read committed): used for this unit only
     elif not CLASSES_KEPT.keep((org, app_sk), epoch, ix):
-        CLASS_CACHE.inc("full")
+        platform_events.emit("knowledge_graph.class_cache.looked_up", result="full")
     return ix
 
 
@@ -471,7 +467,7 @@ async def decide(tx: Tx, org: str, ids: list[str], access: dict[str, Any]) -> De
     served: dict[str, bool] = {}
 
     def to_walk(i: str, reason: str) -> None:
-        FALLBACKS.inc(reason)
+        platform_events.emit("knowledge_graph.access.fell_back", reason=reason)
         d.walk.append(i)
 
     verdict: dict[str, bool] = {}                                      # id -> admitted, for the nodes kg decides
@@ -558,14 +554,14 @@ async def accessible_rows(run: Callable[[Callable[[Tx], Awaitable[Any]]], Awaita
         d, shaped = await run(lambda tx: _read(tx, org, ids, access))
     except Exception:
         logger.warning("kg access check failed; the walk answers", exc_info=True)
-        FALLBACKS.inc("error")
+        platform_events.emit("knowledge_graph.access.fell_back", reason="error")
         return await walk(ids, vrids, access)
     rows = {r["id"]: r for r in shaped}
     if d.walk or vrids:
         for r in await walk(d.walk, vrids, access):
             rows.setdefault(r["id"], r)
-    ANSWERS.inc("kg", value=len(d.admit) + d.denied)
-    ANSWERS.inc("walk", value=len(d.walk))
+    platform_events.emit("knowledge_graph.access.decided", answer="kg", count=len(d.admit) + d.denied)
+    platform_events.emit("knowledge_graph.access.decided", answer="walk", count=len(d.walk))
     if db is not None and (d.admit or d.denied):
         net.maybe_sample(sample_run or run, db, org, d.admit | d.deny, access)
     return list(rows.values())

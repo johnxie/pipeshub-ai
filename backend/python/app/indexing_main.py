@@ -17,6 +17,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 import app.utils.runtime_threads  # must precede all ML library imports
+from app import platform_events
 from app.api.middlewares.request_log import install_request_logging
 from app.api.validation_errors import input_free_422
 from app.capacity.apply import adopt_claim
@@ -102,10 +103,6 @@ from app.modules.indexing.recovery_budget import (
     recovery_exhausted,
     recovery_tracking_id,
 )
-from app.modules.indexing.recovery_metrics import (
-    FOREIGN_ORG_WAITING_RECORDS,
-    INDEX_NOT_READY_SKIPS,
-)
 from app.modules.indexing.scope_sweep_loop import run_scope_sweep_loop
 from app.modules.indexing.vector_membership_backfill import (
     run_vector_membership_backfill_loop,
@@ -120,6 +117,7 @@ from app.modules.parsers.pdf.docling_processor import (
 from app.modules.parsers.pdf.pdf_rasterizer import (
     set_resource_governor as set_pdf_rasterizer_governor,
 )
+from app.plugins import load_plugins
 from app.services.base_client import open_circuits
 from app.services.distributed.interface import IDistributedLeaseManager
 from app.services.graph_db.common.record_visibility import (
@@ -175,9 +173,6 @@ from app.services.resource_governor import ResourceGovernor
 from app.services.resource_governor.controller import run_for_health
 from app.services.resource_governor.shared_slots import shared_slots_directory
 from app.services.resource_governor.yield_signal import YieldSignal
-from app.telemetry.modules.record_storage_metrics import record_recovery_org_pass
-from app.telemetry.ops_exporter import exporter_from_env
-from app.telemetry.setup import setup_telemetry
 from app.utils import error_class, graph_call_metrics
 from app.utils.concurrency import indexing_llm_stats
 from app.utils.env_utils import bind_host, bind_port, uvicorn_worker_healthcheck_timeout
@@ -990,7 +985,7 @@ async def recover_in_progress_records(
 
 def _org_pass_failed(logger: logging.Logger, job: str, org_id: str, exc: Exception) -> None:
     """One organisation's part of a pass failed: say so with its id, and let the later organisations run."""
-    record_recovery_org_pass(job, "failed")
+    platform_events.emit("recovery.org_pass.finished", job=job, outcome="failed")
     logger.warning("Recovery pass %s failed for organisation %s; the later organisations still run: %s: %s", job, org_id, type(exc).__name__, exc)
 
 
@@ -1146,7 +1141,7 @@ async def _sweep_pipeline_stages(
                 is_job_active=is_job_active,
             )
     except GraphIndexNotReady:
-        INDEX_NOT_READY_SKIPS.inc("stage_states")
+        platform_events.emit("recovery.index_not_ready.skipped", sweep="stage_states")
         return 0          # the stage states' index is missing or populating: the sweep waits for the next pass (the provider said so, once)
     if report.republished or report.reclaimed:
         logger.info(
@@ -1375,7 +1370,7 @@ async def _sweep_orphaned_virtual_record_mappings(
         try:
             page = await graph_provider.get_virtual_record_mappings_page(org_id, after_key, page_size)
         except GraphIndexNotReady:
-            INDEX_NOT_READY_SKIPS.inc("orphan_mappings")
+            platform_events.emit("recovery.index_not_ready.skipped", sweep="orphan_mappings")
             break           # skipped for this pass (the provider said so, once); the cursor stays
         except Exception as exc:
             # A page that could not be read is not the end of the collection: the cursor stays where it was, and the next tick reads it again.
@@ -1932,7 +1927,7 @@ async def _republish_refresh_intents(
                 if await refresh_intent.clear_intent(
                     graph_provider, key, held[0], updates, expected_at=(refresh_intent.stored_intent(fresh) or (0, None))[1],
                 ):
-                    refresh_intent.REFRESH_INTENT_EVENTS.inc("expired")
+                    platform_events.emit("record.refresh_intent.changed", change="expired")
                     logger.warning(
                         "The Force reindex requested for record %s was not served within its life and is dropped (record status %s)",
                         key, fresh.get("indexingStatus"),
@@ -1977,7 +1972,7 @@ async def _republish_refresh_intents(
                 if await refresh_intent.clear_intent(
                     graph_provider, key, intent_id, expected_at=(refresh_intent.stored_intent(fresh) or (0, None))[1],
                 ):
-                    refresh_intent.REFRESH_INTENT_EVENTS.inc("connector_off")
+                    platform_events.emit("record.refresh_intent.changed", change="connector_off")
                     logger.info("The Force reindex of record %s ended: its connector is off or removed", key)
         except Exception as exc:
             logger.error("Failed to end the Force reindex of record %s for its connector: %s", key, exc)
@@ -2044,7 +2039,7 @@ async def _republish_refresh_intents(
                             {refresh_intent.ID_FIELD: intent_id, "lastRepublishedAt": now_ms},
                         ))
                     raise
-                refresh_intent.REFRESH_INTENT_EVENTS.inc("resent")
+                platform_events.emit("record.refresh_intent.changed", change="resent")
                 return True
         except Exception as exc:
             logger.error("Failed to re-send the Force reindex of record %s: %s", key, exc)
@@ -2124,7 +2119,7 @@ async def _waiting_record_pages(
         try:
             page = await graph_provider.get_waiting_record_page(org_id, connector_id, status, after_key, page_size, count_foreign=count_foreign)
         except GraphIndexNotReady:
-            INDEX_NOT_READY_SKIPS.inc(sweep)
+            platform_events.emit("recovery.index_not_ready.skipped", sweep=sweep)
             walk.index_not_ready = True         # the provider said so, once
             return
         except Exception as exc:
@@ -2644,7 +2639,7 @@ async def _republish_stranded_records(
                         after_key=after_key,
                     )
                 except GraphIndexNotReady:
-                    INDEX_NOT_READY_SKIPS.inc("stranded_parked")
+                    platform_events.emit("recovery.index_not_ready.skipped", sweep="stranded_parked")
                     break      # the index is missing or populating: this walk is skipped for the pass (the provider said so, once)
                 if not page:
                     break
@@ -2837,7 +2832,7 @@ async def _republish_stranded_records(
     if foreign_org_rows:
         # Not sent under either org: the connector's owner would send a record under an org it does not belong to, and the record's own org does not own
         # the connector. Visible and fixable (the metric, one line per org and pass) instead of silently left, or silently sent.
-        FOREIGN_ORG_WAITING_RECORDS.inc(value=foreign_org_rows)
+        platform_events.emit("recovery.foreign_org_records.seen", count=foreign_org_rows)
         logger.warning(
             "%d waiting record(s) of connectors of this organisation belong to another organisation and were not swept; "
             "their orgId does not match their connector's owner (data inconsistency)",
@@ -3783,10 +3778,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     await configure_envelope(app_container.config_service())
 
-    try:
-        await telemetry.bind(app_container.config_service(), logger).start()
-    except Exception as e:
-        logger.warning(f"❌ Failed to start telemetry pusher: {e}")
+    await plugin_host.start(config_service=app_container.config_service(), logger=logger)
 
     graph_provider = getattr(app_container, '_graph_provider', None)
     if not graph_provider:
@@ -3826,9 +3818,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app_container.resource_governor = governor
     attach_parse_admission_config(app_container.config_service())
     governor_task = asyncio.create_task(governor.run())
-    ops_exporter = exporter_from_env(governor, "indexing")
-    if ops_exporter is not None:
-        ops_exporter.start()
+    platform_events.emit("resource_governor.started", service="indexing")
     # With several worker processes, each claims a cell index and publishes its stats, so that
     # whichever worker answers /health serves every cell's.
     await _start_cell(app, governor)
@@ -3975,17 +3965,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             main_loop_lag_monitor.stop()
     # Shutdown
     logger.info("🔄 Shutting down application")
-    if telemetry.pusher is not None:
-        try:
-            await telemetry.pusher.stop()
-        except asyncio.CancelledError:
-            # Let a genuine shutdown-timeout cancellation propagate instead
-            # of swallowing it here — otherwise the caller (ASGI server)
-            # can't tell shutdown didn't finish, and we'd still attempt the
-            # awaits below on a cancelled task.
-            raise
-        except Exception as e:
-            logger.warning(f"❌ Error stopping telemetry pusher: {e}")
+    await plugin_host.stop()  # a plug-in's failure is logged there; a shutdown-timeout cancellation propagates
 
     vector_memory_task = getattr(app.state, "vector_memory_task", None)
     if vector_memory_task:
@@ -4208,8 +4188,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     except Exception as e:
         logger.error(f"❌ Error during resource governor shutdown: {str(e)}")
     governor.close()
-    if ops_exporter is not None:
-        ops_exporter.stop()
+    platform_events.emit("resource_governor.stopped", service="indexing")
 
     try:
         accessible_records_cache = getattr(app.state, "accessible_records_cache", None)
@@ -4254,8 +4233,9 @@ configure_app(app, "indexing")
 
 # Trace context and the request line.
 install_request_logging(app)
-# Telemetry: metrics middleware + pusher (started/stopped in lifespan).
-telemetry = setup_telemetry(app, service_name="indexing_service")
+# Plug-ins (app.plugins_manifest) add their request middleware here; started and stopped in lifespan.
+plugin_host = load_plugins("indexing_service")
+plugin_host.install(app)
 
 
 @app.get("/health")
