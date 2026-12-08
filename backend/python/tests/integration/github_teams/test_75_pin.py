@@ -125,9 +125,10 @@ async def test_a_commit_pin_is_accepted_only_when_it_is_an_ancestor_of_the_branc
     for label, sha in (("fork-only", fork_only), ("force-pushed", pushed_away)):
         world.set_pins([f"{repo.full_name}@{sha}"])
         mark = len(world.gh.calls)
+        logged = len(world.logs.records)  # this attempt's records only: the other pin's refusal must not satisfy it
         exc = await world.sync(expect_error=True)
         assert "sync did not complete" in str(exc), label
-        assert "not an ancestor" in world.logs.text(), label
+        assert any("not an ancestor" in r.getMessage() for r in world.logs.records[logged:]), label
         served = [c for c in world.api_calls(since=mark) if c.path.endswith(f"/commits/{sha}")]
         assert served and all(c.status == 200 for c in served), f"{label}: the commit endpoint answers for it, so only the proof refuses it"
         assert await _code_ids(world) == tip_ids, label  # nothing indexed from it, nothing removed

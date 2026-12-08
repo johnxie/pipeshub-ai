@@ -2,6 +2,7 @@
 and the ref outside a run. The commit graph is a real one (tests/support/fake_github_git.py)."""
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -30,6 +31,33 @@ A, B, C = "a" * 40, "b" * 40, "c" * 40
 @pytest.fixture()
 def anyio_backend() -> str:
     return "asyncio"
+
+
+class _Records(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(logging.DEBUG)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+def _real_logger(c: MagicMock) -> MagicMock:
+    """The run logs to a real logger whose records the test reads, not to a mock whose call arguments it stringifies: the level and the
+    rendered message of a refusal are then what the assertions see."""
+    handler = _Records()
+    logger = logging.getLogger(f"pin-and-include-runs-{id(c)}")
+    logger.handlers = [handler]
+    logger.propagate = False
+    logger.setLevel(logging.DEBUG)
+    c.logger = logger
+    c._log_records = handler
+    return c
+
+
+def _refusals(c: MagicMock) -> str:
+    """The text of the ERROR records the run logged."""
+    return "\n".join(r.getMessage() for r in c._log_records.records if r.levelno == logging.ERROR)
 
 
 def _filters(*, pins: list[str] | None = None, includes: list[str] | None = None, excludes: list[str] | None = None) -> FilterCollection:
@@ -78,7 +106,7 @@ def _connector(git: FakeGitRepo, filters: FilterCollection | None, checkpoint: d
 
 
 def _sync(c: MagicMock) -> ReposSync:
-    sync = ReposSync(c)
+    sync = ReposSync(_real_logger(c))
     sync._full_sync = AsyncMock(return_value=True)
     sync._incremental_sync = AsyncMock(return_value=True)
     sync._load_linguist_exclusions = AsyncMock(return_value=None)
@@ -212,7 +240,7 @@ class TestPinnedRuns:
         sync._full_sync.assert_not_awaited()
         sync._incremental_sync.assert_not_awaited()
         c.data_source.get_branch.assert_not_awaited()  # never falls back to the branch head
-        assert "v9" in str(c.logger.error.call_args)
+        assert "v9" in _refusals(c)
 
     async def test_a_repository_without_an_entry_follows_its_branch_whatever_its_neighbours_pin(self) -> None:
         git = _git()
@@ -301,7 +329,7 @@ class TestIncludeRuns:
 
         sync._full_sync.assert_not_awaited()
         sync._incremental_sync.assert_not_awaited()
-        assert "Include paths" in str(c.logger.error.call_args)
+        assert "Include paths" in _refusals(c)
 
 
 def _tree(*paths: str) -> SimpleNamespace:
@@ -309,7 +337,7 @@ def _tree(*paths: str) -> SimpleNamespace:
 
 
 async def _full(c: MagicMock, paths: tuple[str, ...]) -> tuple[bool, ReposSync]:
-    sync = ReposSync(c)
+    sync = ReposSync(_real_logger(c))
     sync._load_linguist_exclusions = AsyncMock(return_value=None)
     sync._persist_tree_entries = AsyncMock(return_value=(True, 0, len(paths)))
     sync._prune_deleted_paths = AsyncMock(return_value=True)
@@ -324,7 +352,7 @@ class TestATruncatedListingIsWalkedOnceAndJudgedBeforeThePrune:
 
     @staticmethod
     def _walk(c: MagicMock) -> ReposSync:
-        sync = ReposSync(c)
+        sync = ReposSync(_real_logger(c))
         sync._persist_tree_entries = AsyncMock(return_value=(True, 0, 1))
         sync._prune_deleted_paths = AsyncMock(return_value=True)
         sync._policy = PathPolicy(include_specs=getattr(c, "_include", ()))
@@ -349,7 +377,7 @@ class TestATruncatedListingIsWalkedOnceAndJudgedBeforeThePrune:
         sync = self._walk(c)
         assert await sync._full_sync_untruncated(make_repo(), A) is False
         sync._prune_deleted_paths.assert_not_awaited()
-        assert "contnet/" in str(c.logger.error.call_args)
+        assert "contnet/" in _refusals(c)
         written = [call.args[0] for call in c.record_sync_point.update_sync_point.await_args_list]
         assert any("code-refusal" in k for k in written)  # remembered for this commit; the checkpoint is not advanced by the caller
 
@@ -375,7 +403,7 @@ class TestATruncatedWalkJudgesTheSameTreeAsAFullListing:
 
     @staticmethod
     def _walk(c: MagicMock, folders: dict[str, list[str]], root_files: tuple[str, ...] = ()) -> ReposSync:
-        sync = ReposSync(c)
+        sync = ReposSync(_real_logger(c))
         sync._persist_tree_entries = AsyncMock(return_value=(True, 0, 1))
         sync._prune_deleted_paths = AsyncMock(return_value=True)
         sync._policy = PathPolicy(include_specs=getattr(c, "_include", ()), exclude_globs=getattr(c, "_exclude", ()))
@@ -421,7 +449,7 @@ class TestATruncatedWalkJudgesTheSameTreeAsAFullListing:
         sync = self._walk(c, {"src": ["app.py"], "docs": ["guide.md"]})
         assert await sync._full_sync_untruncated(make_repo(), A) is False
         sync._prune_deleted_paths.assert_not_awaited()
-        assert "contnet/" in str(c.logger.error.call_args)
+        assert "contnet/" in _refusals(c)
 
     async def test_a_folder_the_builtin_rules_drop_is_no_evidence(self) -> None:
         c = make_mock_connector()
@@ -439,7 +467,7 @@ class TestPruneGuards:
         assert ok is False
         sync._persist_tree_entries.assert_not_awaited()
         sync._prune_deleted_paths.assert_not_awaited()
-        assert "contnet/" in str(c.logger.error.call_args)
+        assert "contnet/" in _refusals(c)
 
     async def test_filters_that_leave_nothing_refuse(self) -> None:
         c = make_mock_connector()
@@ -726,7 +754,7 @@ class TestAnUnreadableStoredEntry:
 
         c.data_source.get_branch.assert_not_awaited()
         sync._full_sync.assert_not_awaited()
-        assert "`:`" in str(c.logger.error.call_args)
+        assert "`:`" in _refusals(c)
         assert await sync.run(make_repo(repo_id=2002, name="other")) is True  # another repository is untouched
 
 
