@@ -135,6 +135,27 @@ def evidence_ref_of_records(context: AgentContext | Any) -> dict[str, str]:  # n
     return refs
 
 
+# The same in Hindi, in Devanagari and romanised (Hinglish): whole words, as the combining-mark-aware tokeniser of
+# `setup._title_tokens` splits them, so "उसमें" is one word and "us" never matches inside "status".
+_REFERS_BACK_WORDS: Final = frozenset({
+    "उस", "इस", "उसमें", "इसमें", "वह", "वो", "पिछला", "पिछले", "दूसरा", "दूसरे", "और", "उसके", "इसके",
+    "woh", "wo", "us", "usme", "usmein", "isme", "ismein", "uska", "iska", "pichla", "pichhle", "doosra", "dusra",
+    "aur",
+})
+_REFERS_BACK_PAIRS: Final = frozenset({("uske", "baare"), ("iske", "baare")})
+
+
+def refers_back(request_text: str) -> bool:
+    """Whether a request leans on the conversation ("and what about section 3?", "aur us report mein…",
+    "उसमें section 3…"), in English, Hindi or Hinglish."""
+    if _REFERS_BACK_RE.search(request_text):
+        return True
+    import regex
+
+    words = regex.findall(r"[\p{L}\p{M}\p{N}\u200d]+", request_text.casefold())
+    return bool(_REFERS_BACK_WORDS.intersection(words)) or any(pair in _REFERS_BACK_PAIRS for pair in zip(words, words[1:]))
+
+
 def whole_read_room(context: AgentContext | Any, placed_tokens: int, history_tokens: int | None = None) -> int | None:  # noqa: ANN401
     """What a whole-record read could use with ``placed_tokens`` in the person's message: `whole_fetch_tokens`,
     within the low-water room of the messages' budget less the history (``history_tokens``, by default what was
@@ -175,7 +196,7 @@ def history_for_read(context: AgentContext | Any, request_text: str, placed_toke
     )
     if not messages:
         return None
-    keep = 2 if _REFERS_BACK_RE.search(request_text) else 1
+    keep = 2 if refers_back(request_text) else 1
     kept_tokens = count_tokens(messages[-2 * keep:])
     allowed = _low_water(int(room)) - placed_tokens - _TURN_FRAMING_TOKENS - int(size * WHOLE_READ_SHARE)
     return max(allowed, kept_tokens), keep, kept_tokens
@@ -382,6 +403,6 @@ __all__ = [
     "SHOWN_STATE_KEY", "WHOLE_READ_FALLBACK_STATE_KEY", "WHOLE_READ_HISTORY_STATE_KEY", "WHOLE_READ_SHARE",
     "WHOLE_READ_TARGET_STATE_KEY", "answered_from_part", "evidence_ref_of_records", "evidence_share",
     "fetch_chars_within", "fetch_tokens_left", "fixed_tool_turn", "history_for_read", "note_fetch_spent",
-    "private_stream_text", "record_ids_for_refs", "restore_history", "seed_private_history", "shown_record_ids",
+    "private_stream_text", "record_ids_for_refs", "refers_back", "restore_history", "seed_private_history", "shown_record_ids",
     "shrink_history_for_read", "turn_profile", "whole_fetch_tokens", "whole_read_room", "with_partial_note",
 ]

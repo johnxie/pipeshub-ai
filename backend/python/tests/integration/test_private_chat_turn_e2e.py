@@ -1259,6 +1259,21 @@ class TestTheHistoryGivesWayForTheRead:
         replayed = [_text(m) for m in model.calls[0] if m.type == "ai"]
         assert [r.split(" ", 1)[0] for r in replayed][-2:] == ["MIDDLE", "LATEST"]
 
+    @pytest.mark.parametrize("request_text", [
+        "aur us report mein findings bhi batao",
+        "उसमें section 3 के बारे में बताओ",
+    ])
+    async def test_a_hindi_or_hinglish_follow_up_keeps_the_last_two_exchanges(self, request_text: str) -> None:
+        # Judged a whole-document request here, so the server reads and the history gives way.
+        model = _Model()
+        with patch("app.modules.agents.record_escalation.policy.needs_whole_document", return_value=True):
+            await _turn({"query": request_text, "chatMode": "internal_search",
+                         "previousConversations": _three_exchanges()}, model,
+                        prefetch=_sized_prefetch("BBBBBBBA", 180, items=300))
+        replayed = [_text(m).split(" ", 1)[0] for m in model.calls[0] if m.type == "ai"]
+        assert _RecordingGate.asked == [["rec-audit-0010"]]
+        assert replayed == ["MIDDLE", "LATEST"]
+
     async def test_a_follow_up_without_a_read_replays_the_whole_history(self) -> None:
         model = _Model()
         await _turn({"query": "And what about section 3?", "chatMode": "internal_search",
