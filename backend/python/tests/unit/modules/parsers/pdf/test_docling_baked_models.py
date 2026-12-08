@@ -745,8 +745,10 @@ def test_a_converter_built_while_the_models_are_rejected_cannot_replace_the_rebu
         assert not pdf_done.is_set(), "the PDF thread finished while the DOCX build was held"
     finally:
         release.set()
-        docx.join(20)
-        pdf_thread.join(20)
+        # A failed assertion can leave the PDF thread unstarted, and joining it would raise over that assertion.
+        for thread in (docx, pdf_thread):
+            if thread.ident is not None:
+                thread.join(20)
     assert not docx.is_alive() and not pdf_thread.is_alive()
     assert dp._baked_disabled is True
     assert dp._converter_for("b.pdf", b"%PDF-").artifacts is None, "a later PDF reads the rejected directory"
