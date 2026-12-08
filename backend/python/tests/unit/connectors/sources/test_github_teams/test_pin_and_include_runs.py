@@ -8,8 +8,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from app.connectors.core.registry.filters import FilterCollection, SyncFilterKey
-from app.connectors.sources.github_teams.pins import PinError
 from app.connectors.sources.github.connector import GithubConnector
+from app.connectors.sources.github_teams.pins import PinError
 from app.connectors.sources.github_teams.repos import ReposSync
 from app.modules.parsers.code_parser.path_policy import (
     EXCLUDE_MEANING_VERSION,
