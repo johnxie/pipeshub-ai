@@ -1356,6 +1356,38 @@ class TestHindiWholeDocumentRequests:
         assert events["RUN_FINISHED"][0]["result"]["answer"].rstrip().splitlines()[-1].startswith(PARTIAL_ANSWER_NOTE)
 
 
+class TestHindiPinpointQuestionsStayOrdinary:
+    """A Hindi, Hinglish or English pinpoint question that shares a word with a whole-document request ("पूरा नाम",
+    "har mahine", "pure profit") is an ordinary turn on cpu: no read, no note, the whole history replayed."""
+
+    @pytest.fixture(autouse=True)
+    def _gate(self) -> Any:  # noqa: ANN401
+        _RecordingGate.asked = []
+        with patch("app.utils.fetch_full_record.RecordReadGate", _RecordingGate):
+            yield
+
+    @pytest.mark.parametrize("request_text", [
+        "प्रबंधक का पूरा नाम क्या है?",
+        "हर महीने बैठक किस दिन होती है?",
+        "सारांश किसने लिखा?",
+        "sab se pehle kya hua",
+        "poore saal ka budget kitna hai",
+        "What is the pure profit margin in Q3?",
+        "Who chairs the SAB committee?",
+    ])
+    async def test_no_read_no_note_full_history(self, request_text: str) -> None:
+        from app.agents.agent_loop.private_turn import PARTIAL_ANSWER_NOTE
+
+        model = _Model()
+        events = await _turn({"query": request_text, "chatMode": "internal_search",
+                              "previousConversations": _three_exchanges()}, model,
+                             prefetch=_sized_prefetch("AAAAAAAA", 70, items=60))
+        replayed = [_text(m).split(" ", 1)[0] for m in model.calls[0] if m.type == "ai"]
+        assert _RecordingGate.asked == []
+        assert PARTIAL_ANSWER_NOTE not in events["RUN_FINISHED"][0]["result"]["answer"]
+        assert replayed == ["OLDEST", "MIDDLE", "LATEST"]
+
+
 class TestTheNoteCountsWhatIsShown:
     async def test_after_a_denied_read_the_note_counts_the_restored_evidence(self) -> None:
         class _Denied(_RecordingGate):

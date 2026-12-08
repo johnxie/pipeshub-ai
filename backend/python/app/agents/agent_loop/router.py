@@ -141,10 +141,8 @@ def _base_constraints(attachments: list[dict[str, Any]] | None = None) -> list[s
 def _whole_in_hindi(context: AgentContext, query: str) -> bool:
     """A Hindi or Hinglish whole-document request, on a fixed-tool Private turn only (cloud and the standard profile
     keep the English check alone)."""
-    from app.agents.agent_loop.private_turn import (
-        fixed_tool_turn,
-        whole_document_in_hindi,
-    )
+    from app.agents.agent_loop.private_turn import fixed_tool_turn
+    from app.agents.chat_modes.hindi_intent import whole_document_in_hindi
 
     return fixed_tool_turn(context) and whole_document_in_hindi(query)
 

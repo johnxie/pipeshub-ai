@@ -1,89 +1,118 @@
-"""Hindi and Hinglish whole-document requests (summary, all, every, list, key points, risks) are judged so on a
-fixed-tool Private turn, where the router's English check alone judged none of the Devanagari ones; cloud and the
-standard profile keep the English check alone."""
+"""Hindi and Hinglish whole-document requests are judged so on a fixed-tool Private turn by structure, not by a word
+alone: a quantifier beside a document word, a summary word with a request verb, "मुख्य बिंदु", a doubled question,
+"संक्षेप में". Pinpoint questions that share those words ("पूरा नाम", "har mahine", "pure profit") stay ordinary.
+Cloud and the standard profile keep the English check alone, on both of the router's paths."""
 
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
-from app.agents.agent_loop.private_turn import (
-    PROFILE_STATE_KEY,
-    whole_document_in_hindi,
-)
-from app.agents.agent_loop.router import _whole_in_hindi
+from app.agent_loop_lib.core.messages import ToolCall
+from app.agent_loop_lib.transport.registry import TransportRegistry
+from app.agents.agent_loop.private_turn import PROFILE_STATE_KEY
+from app.agents.agent_loop.router import _whole_in_hindi, select_loop_and_goal
+from app.agents.chat_modes.hindi_intent import whole_document_in_hindi
 from app.agents.chat_modes.private_mode import CLOUD_PROFILE
 from app.modules.agents.record_escalation.policy import needs_whole_document
 from tests.unit.agents.actions.knowledge_graph.test_fetch_private_budget import _cpu
+from tests.unit.agents.adapter.conftest import FakeChatModel, make_context
+from tests.unit.agents.adapter.support.scripted_transport import ScriptedTransport
 
-DEVANAGARI = [
-    "हार्बरलाइन सर्विसेज़ ओवरव्यू का सारांश दो।",
-    "हार्बरलाइन ओवरव्यू की हर मद की सूची दो।",
-    "हार्बरलाइन ओवरव्यू का पूरा सारांश दो।",
-    "हार्बरलाइन ओवरव्यू के सभी दायित्व क्या हैं?",
-    "हार्बरलाइन ओवरव्यू के हर खंड का सारांश दो।",
-    "पूरी रिपोर्ट का सारांश दो",
-    "यात्रा नीति के सब नियम बताओ",
-    "ऑडिट रिपोर्ट के मुख्य बिंदु बताओ",
-    "इस योजना के सारे जोखिम बताओ",
-    "प्रबंधन कार्य योजना की पूरी सूची दो",
-    "अनुबंध के सभी खंडों का सार दो",
-    "बोर्ड पैक का संपूर्ण विवरण दो",
-    "नीति पुस्तिका 2027 के प्रत्येक नियम की सूची बनाओ",
-    "आपूर्ति समझौते के सारे दायित्व गिनाओ",
-    "रिलीज़ नोट्स 4.2 में हुए सभी बदलाव बताओ",
+WHOLE_DEVANAGARI = [
+    "वार्षिक रिपोर्ट का पूरा निचोड़ बताइए।", "खरीद नीति की हर शर्त गिनाओ।", "इस अनुबंध में क्या-क्या लिखा है, विस्तार से बताओ।",
+    "बैठक के कार्यवृत्त का सार दीजिए।", "सुरक्षा मानक के सारे नियम बताओ।", "परियोजना योजना के सभी चरणों की सूची चाहिए।",
+    "ऑडिट रिपोर्ट के मुख्य बिंदु क्या हैं?", "कर्मचारी पुस्तिका को संक्षेप में समझाओ।", "जोखिम रजिस्टर में दर्ज हर जोखिम बताओ।",
+    "आपूर्ति समझौते की संपूर्ण जानकारी दो।", "नीति दस्तावेज़ का सारांश हिंदी में दो।", "रोडमैप के समस्त लक्ष्य बताइए।",
+    "पूरी प्रस्तुति का सार क्या है?", "प्रशिक्षण मैनुअल के प्रत्येक अध्याय का सार दो।", "बजट फ़ाइल में कौन-कौन सी मदें हैं?",
+    # Fresh.
+    "पूरी रिपोर्ट का सारांश दो", "प्रबंधन कार्य योजना की पूरी सूची दो", "इस योजना के सारे जोखिम बताओ",
 ]
-HINGLISH = [
-    "Harbourline services overview ka summary do.",
-    "Harbourline overview ke har item ki list do.",
-    "Harbourline overview ka poora summary do.",
-    "Harbourline overview ki saari obligations kya hain?",
-    "Harbourline overview ke har section ka summary do.",
-    "audit report ke saare findings batao",
-    "travel policy ke sab rules batao",
-    "plan ke mukhya bindu batao",
-    "supply agreement ka pura saar do",
-    "board pack ka khulasa do",
-    "is report ke sabhi risks batao",
-    "release notes 4.2 ke saare changes list karo",
-    "contract ki poori summary chahiye",
-    "handbook ke har chapter ka saransh do",
-    "minutes ke saare decisions batao",
+WHOLE_HINGLISH = [
+    "annual report ka poora nichod batao", "purchase policy ki har shart ginao",
+    "is contract mein kya kya likha hai detail mein batao", "meeting minutes ka saar do",
+    "security standard ke saare rules batao", "project plan ke sabhi phases ki list chahiye",
+    "audit report ke mukhya bindu kya hain", "employee handbook ko short mein samjhao",
+    "risk register ke har risk ke baare mein batao", "supply agreement ki sampurn jaankari do",
+    "policy document ka saransh do", "roadmap ke saare goals batao", "puri presentation ka khulasa karo",
+    "training manual ke har chapter ka saar do", "budget file mein kaun kaun se items hain",
+    # Fresh.
+    "management action plan ke saare actions batao", "Harbourline overview ki saari obligations kya hain?",
 ]
-ORDINARY = [
-    "Who owns action 3 in the management action plan?",
-    "When is action 7 due?",
-    "What is the notice period in the supply agreement?",
-    "हार्बरलाइन का मालिक कौन है?",
-    "एक्शन 3 की नियत तारीख क्या है?",
-    "Harbourline ka owner kaun hai?",
-    "action 7 kab due hai?",
-    "notice period kitna hai?",
-    "यात्रा नीति में होटल की सीमा क्या है?",
-    "travel policy mein hotel limit kya hai?",
+PINPOINT_HINDI = [
+    "प्रबंधक का पूरा नाम क्या है?", "सब से पहले क्या हुआ था?", "हर महीने बैठक किस दिन होती है?",
+    "क्या सभी कर्मचारी को छुट्टी मिलती है, कितने दिन?", "पूरी राशि कितनी है?", "जोखिम अधिकारी कौन है?", "सारांश किसने लिखा?",
+    "हर बार कौन मंज़ूरी देता है?", "पूरे साल का बजट कितना है?", "सब ठीक है क्या प्रोजेक्ट में?",
+    "manager ka pura naam kya hai", "sab se pehle kya hua", "har mahine meeting kis din hoti hai",
+    "kya sabhi employees ko chhutti milti hai", "puri amount kitni hai", "risk officer kaun hai",
+    "har baar approval kaun deta hai", "poore saal ka budget kitna hai", "sab theek hai kya project mein",
+    "saar kisne likha",
+    # Fresh.
+    "सारांश की तारीख क्या है?", "पूरा पता बताओ", "har din kitne orders aate hain", "saar ka matlab kya hai",
+    "sab log kab milenge", "पूरी टीम कहाँ बैठती है?",
+]
+PINPOINT_ENGLISH = [
+    "What is the pure profit margin in Q3?", "What colour is the sari in the brand guide?", "Who chairs the SAB committee?",
+    "Is the Saar plant listed?", "When did Har Gobind join?", "What does the pure-play clause say about exclusivity?",
+    "Who signed the Sari supplier contract?", "What is the main points table header?", "Is the sab account active?",
+    "How pure is the sample?",
+    # Fresh.
+    "Is Saar the supplier for Q4?", "What is the har value in the sensor log?",
 ]
 
 
-@pytest.mark.parametrize("request_text", DEVANAGARI)
+@pytest.mark.parametrize("request_text", WHOLE_DEVANAGARI)
 def test_a_devanagari_whole_document_request(request_text: str) -> None:
     assert whole_document_in_hindi(request_text)
 
 
-def test_hinglish_whole_document_requests_with_the_english_check() -> None:
-    judged = [q for q in HINGLISH if needs_whole_document(None, q) or whole_document_in_hindi(q)]
-    assert len(judged) == len(HINGLISH), sorted(set(HINGLISH) - set(judged))
+@pytest.mark.parametrize("request_text", WHOLE_HINGLISH)
+def test_a_hinglish_whole_document_request(request_text: str) -> None:
+    assert needs_whole_document(None, request_text) or whole_document_in_hindi(request_text)
 
 
-@pytest.mark.parametrize("request_text", ORDINARY)
-def test_an_ordinary_request_is_not(request_text: str) -> None:
+@pytest.mark.parametrize("request_text", PINPOINT_HINDI + PINPOINT_ENGLISH)
+def test_a_pinpoint_question_is_not_judged_whole_by_the_hindi_check(request_text: str) -> None:
     assert not whole_document_in_hindi(request_text)
-    assert not needs_whole_document(None, request_text)
+
+
+def test_the_hindi_check_adds_no_false_positive_to_the_english_one() -> None:
+    # The router ORs the two on a fixed-tool turn; any pinpoint question it judges whole is the English check's own
+    # (the same on base and in cloud), never this one's.
+    english = {q for q in PINPOINT_HINDI + PINPOINT_ENGLISH if needs_whole_document(None, q)}
+    composed = {q for q in PINPOINT_HINDI + PINPOINT_ENGLISH if needs_whole_document(None, q) or whole_document_in_hindi(q)}
+    assert composed == english
 
 
 def test_only_a_fixed_tool_turn_reads_hindi_whole_document_requests() -> None:
     cpu = SimpleNamespace(tool_state={PROFILE_STATE_KEY: _cpu()})
     cloud = SimpleNamespace(tool_state={PROFILE_STATE_KEY: CLOUD_PROFILE})
-    assert _whole_in_hindi(cpu, DEVANAGARI[5])
-    assert not _whole_in_hindi(cloud, DEVANAGARI[5])
-    assert not _whole_in_hindi(SimpleNamespace(tool_state={}), DEVANAGARI[5])
+    assert _whole_in_hindi(cpu, WHOLE_DEVANAGARI[0])
+    assert not _whole_in_hindi(cloud, WHOLE_DEVANAGARI[0])
+    assert not _whole_in_hindi(SimpleNamespace(tool_state={}), WHOLE_DEVANAGARI[0])
+
+
+async def _route(chat_mode: str, query: str, profile: Any) -> bool:  # noqa: ANN401
+    context = make_context()
+    if profile is not None:
+        context.tool_state[PROFILE_STATE_KEY] = profile
+    transport = ScriptedTransport().add_tool_call(
+        ToolCall(id="tc1", name="task_complete", arguments={"output": query}),
+    )
+    registry = TransportRegistry()
+    registry.register("langchain", lambda: transport)
+    await select_loop_and_goal(
+        chat_mode=chat_mode, query=query, llm=FakeChatModel(), context=context, transport_registry=registry,
+    )
+    return bool(context.needs_whole_document)
+
+
+@pytest.mark.parametrize("chat_mode", ["quick", "react"], ids=["no-intent-call", "intent-call"])
+async def test_both_router_paths_apply_it_on_a_fixed_tool_turn_only(chat_mode: str) -> None:
+    whole, pinpoint = "पूरी रिपोर्ट का सारांश दो", "प्रबंधक का पूरा नाम क्या है?"
+    assert await _route(chat_mode, whole, _cpu())
+    assert not await _route(chat_mode, pinpoint, _cpu())
+    assert not await _route(chat_mode, whole, CLOUD_PROFILE)
+    assert not await _route(chat_mode, whole, None)
