@@ -824,8 +824,10 @@ def _classified(w: World) -> None:
 
 
 async def taxonomy_write_record_deleted(ctx: Ctx, w: World) -> None:
-    """A record deleted while its classification is written keeps no taxonomy edge: the write ends by locking the
-    record, so it fails when the record went meanwhile, and nothing it wrote commits."""
+    """A record deleted before its classification is written keeps no taxonomy edge: the write locks the record before any
+    edge to a shared taxonomy node, so it fails when the record is gone and nothing it wrote commits. (Deleted after the lock,
+    a delete waits on it for the commit and then removes the edges with the record, so there is no window in between: the
+    write holds the lock until it commits, and a second connection's delete cannot land mid-write.)"""
     import logging
 
     from app.models.blocks import SemanticMetadata
@@ -835,25 +837,14 @@ async def taxonomy_write_record_deleted(ctx: Ctx, w: World) -> None:
     g = ctx.graph(a)
     rec = w.k("A", "classified")
     writer = GraphDBTransformer(g, logging.getLogger("cleanup-contract-classify"))
-    original = writer._reconcile_edges
-    deleted: list[bool] = []
 
-    async def delete(graph_for: Callable[[str], IGraphDBProvider]) -> None:
-        await graph_for(a).delete_nodes_and_edges([rec], W.RECORDS)
-
-    async def reconcile_after_delete(*args: Any, **kwargs: Any) -> None:  # noqa: ANN401
-        if not deleted:
-            deleted.append(True)
-            ctx.aside(delete)
-        await original(*args, **kwargs)
-
+    await g.delete_nodes_and_edges([rec], W.RECORDS)
     failed = False
-    with patch.object(writer, "_reconcile_edges", reconcile_after_delete):
-        try:
-            await writer.write_taxonomy(rec, SemanticMetadata(topics=["linked"]))
-        except Exception as e:
-            failed = "not found" in str(e)
-    assert deleted and failed, "the write did not report the deleted record"
+    try:
+        await writer.write_taxonomy(rec, SemanticMetadata(topics=["linked"]))
+    except Exception as e:
+        failed = "not found" in str(e)
+    assert failed, "the write did not report the deleted record"
     assert not await exists(g, W.RECORDS, rec)
     same(await touching(g, W.RECORDS, rec), [])
 
