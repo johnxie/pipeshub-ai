@@ -30,6 +30,8 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
+import regex
+
 from app.agents.actions.knowledge_graph.ops.scope import ATTACHMENT_RECORD_IDS_KEY
 from app.agents.agent_loop.answer_rules import (
     READ_RECORDS_IN_FULL_STATE_KEY,
@@ -757,7 +759,7 @@ WHOLE_READ_NOTE = "[This document was read for this request, from its start or b
 _MULTI_TARGET_RE = re.compile(
     r"\b(?:compar(?:e[sd]?|ing|isons?)|contrast(?:s|ed|ing)?|versus|vs\.?|differ(?:s|ence|ences|ent)?|both|either|"
     r"against|relat(?:es|ed|ing|ion|ionship) (?:to|with|between)|side[- ]by[- ]side|which is (?:better|worse|best)|"
-    r"each of)\b",
+    r"each of|in (?:the )?light of|stacks? up)\b",
     re.IGNORECASE,
 )
 # A clear target: the first passage's record holds at least this share of the passages the retrieval returned, and
@@ -766,7 +768,9 @@ _TARGET_SHARE = 0.6
 # Another record holding at least this share of the retrieval keeps its best passage beside a server read, so the
 # model sees it and can fetch it by its ref.
 _KEEP_SHARE = 0.2
-_TITLE_TOKEN_RE = re.compile(r"[^\W_]+")
+# A word of a title or a request: letters with their combining marks (so Devanagari stays whole), digits, a
+# dotted version ("4.1") as one word.
+_TITLE_TOKEN_RE = regex.compile(r"\d+(?:\.\d+)+|[\p{L}\p{M}\p{N}\u200d]+")
 _FILE_EXTENSION_RE = re.compile(r"\.(?:pdf|docx?|xlsx?|pptx?|csv|txt|md|html?)$", re.IGNORECASE)
 # Words a request and a title share without naming the document: function words and the request's own verbs.
 _TITLE_STOP: Final = frozenset(
@@ -777,37 +781,89 @@ _TITLE_STOP: Final = frozenset(
 )
 
 
-def _title_tokens(text: str) -> set[str]:
-    """``text``'s words as titles are matched: lower case, a file extension dropped, function words left out, a
-    plural ``s`` dropped."""
-    words = _TITLE_TOKEN_RE.findall(_FILE_EXTENSION_RE.sub("", text).casefold())
-    return {w[:-1] if len(w) > 3 and w.endswith("s") else w for w in words if w not in _TITLE_STOP and len(w) > 1}
+def _word(raw: str) -> str:
+    return raw[:-1] if len(raw) > 3 and raw.endswith("s") and raw[:-1].isalpha() else raw
 
 
-def _named_records(request: str, titles: Mapping[str, str]) -> set[str]:
-    """The records of ``titles`` (record id to title) the request names: those with a title word it uses that no
-    other title in the retrieval has. A word several titles share ("VBI", "Tidewatch") names none of them."""
-    asked = _title_tokens(request)
+def _word_list(text: str) -> list[str]:
+    """``text``'s words in order, lower case, a file extension dropped, a plural ``s`` dropped; one letter only when
+    it is a digit."""
+    raw = _TITLE_TOKEN_RE.findall(_FILE_EXTENSION_RE.sub("", text.strip()).casefold())
+    return [_word(w) for w in raw if len(w) > 1 or w.isdigit()]
+
+
+def _words(text: str) -> set[str]:
+    return set(_word_list(text))
+
+
+def _title_tokens(title: str) -> set[str]:
+    """The words of a title that can name it: its words less function words, or all of them when it has no other
+    ("Summary")."""
+    words = _words(title)
+    return (words - _TITLE_STOP) or words
+
+
+def _name_matches(request: str, titles: Mapping[str, str]) -> dict[str, set[str]]:
+    """For each record of ``titles`` (record id to title) the request names, the words of its title the request uses
+    that no other title in the retrieval has. A word several titles share ("VBI", "Tidewatch") names none."""
+    asked = _words(request)
     words = {record_id: _title_tokens(title) for record_id, title in titles.items()}
     owners: dict[str, int] = {}
     for title_words in words.values():
         for word in title_words:
             owners[word] = owners.get(word, 0) + 1
-    return {record_id for record_id, title_words in words.items() if any(owners[w] == 1 for w in title_words & asked)}
+    matches = {record_id: {w for w in title_words & asked if owners[w] == 1} for record_id, title_words in words.items()}
+    return {record_id: found for record_id, found in matches.items() if found}
+
+
+def _named_records(request: str, titles: Mapping[str, str]) -> set[str]:
+    """The records of ``titles`` the request names by a title word of their own (`_name_matches`)."""
+    return set(_name_matches(request, titles))
+
+
+# Words and marks that join two names as two things asked for: "Harbourline and Tidewatch", "X, then Y", "X aur Y".
+_JOINERS: Final = frozenset({
+    "and", "or", "plus", "with", "alongside", "then", "also", "well", "aur", "ya", "together",
+})
+_JOINER_MARK_RE = re.compile(r"[,&+/;]")
+
+
+def _joined(request: str, first: set[str], second: set[str]) -> bool:
+    """Whether the request joins a word of ``first`` and a word of ``second`` as two things ("the plan and the
+    report"), not one inside the other's phrase ("the leave section of the employee handbook")."""
+    pieces = regex.findall(r"\d+(?:\.\d+)+|[\p{L}\p{M}\p{N}\u200d]+|[,&+/;]", request.casefold())
+    words = [p if _JOINER_MARK_RE.fullmatch(p) or p in _JOINERS else _word(p) for p in pieces]
+    at_first = [i for i, w in enumerate(words) if w in first]
+    at_second = [i for i, w in enumerate(words) if w in second]
+    for i in at_first:
+        for j in at_second:
+            low, high = sorted((i, j))
+            if any(w in _JOINERS or _JOINER_MARK_RE.fullmatch(w) for w in words[low + 1:high]):
+                return True
+    return False
 
 
 def _whole_read_target(request: str, records: list[str], titles: Mapping[str, str] | None = None) -> str | None:
     """The one record a whole-document request is about, judged on the passages the retrieval returned
     (``records``: their record ids, most relevant first), before the evidence budget or the read cut them: the first
-    passage's record, when it holds at least 60 % of them and no other record more than half as many, the request
-    compares nothing, and it names (by title, ``titles``) no other record of the retrieval. None: no single clear
-    target, and the model keeps the fetch tool."""
+    passage's record, when it holds at least 60 % of them and no other record more than half as many, and the
+    request compares nothing. A request that names (by title, ``titles``) another record of the retrieval gets no
+    read when it does not name the first, names the other more strongly (more of its own title words), or names
+    both as strongly and joins them as two ("the plan and the report", "Harbourline, then Tidewatch"); "the leave
+    section of the employee handbook" beside a "Leave Policy" is one document. A named record the read goes ahead
+    beside keeps its best passage (`_read_turn_order`). None: no single clear target, and the model keeps the fetch
+    tool."""
     if not records or _MULTI_TARGET_RE.search(request):
         return None
     top = records[0]
-    named = _named_records(request, titles or {})
-    if named - {top}:
-        return None
+    named = _name_matches(request, titles or {})
+    for other, words in named.items():
+        if other == top:
+            continue
+        if top not in named or len(words) > len(named[top]):
+            return None
+        if len(words) == len(named[top]) and _joined(request, named[top], words):
+            return None
     counts = sorted((records.count(r) for r in set(records) if r != top), reverse=True)
     held = records.count(top)
     if held < _TARGET_SHARE * len(records) or (counts and 2 * counts[0] > held):
@@ -841,13 +897,18 @@ def _unit_titles(units: list[dict[str, Any]], records: Mapping[str, Any]) -> dic
     return titles
 
 
-def _read_turn_order(units: list[dict[str, Any]], target: str) -> tuple[list[dict[str, Any]], int]:
-    """The units of a server-read turn in the order its evidence takes them: the target's best passage and the best
-    passage of every other record holding at least 20 % of the retrieval, most relevant first, then the rest. The
-    count is how many lead, which the evidence always shows, so no such record is hidden by the read."""
+def _read_turn_order(
+    units: list[dict[str, Any]], target: str, top_n: int, named: set[str] = frozenset(),  # type: ignore[assignment]
+) -> tuple[list[dict[str, Any]], int]:
+    """The units of a server-read turn in the order its evidence takes them: the target's best passage, then the
+    best passage of every other record in the first ``top_n`` passages (what an ordinary turn would show), of every
+    record holding at least 20 % of the retrieval and of every record the request names, most relevant first; then
+    the rest. The count is how many lead, which the evidence always shows: the read never hides a record an
+    ordinary turn would have shown, whatever its title says."""
     records = _unit_records(units)
     total = len(records) or 1
-    kept = {target} | {r for r in set(records) if records.count(r) >= _KEEP_SHARE * total}
+    kept = {target} | set(records[:top_n]) | named
+    kept |= {r for r in set(records) if records.count(r) >= _KEEP_SHARE * total}
     lead: list[dict[str, Any]] = []
     for unit in units:
         record_id = str((unit.get("metadata") or {}).get("recordId") or "")
@@ -931,6 +992,28 @@ def _evidence_message(notes: list[str], passages: list[ShownPassage], hint: str)
     return "\n\n".join(part for part in ("\n".join(n.strip() for n in notes), evidence_text(passages), hint) if part)
 
 
+def _read_fits(
+    context: AgentContext, goal: Goal, notes: list[str], ordered: list[dict[str, Any]], lead: int,
+    records: Mapping[str, Any], mapper: CitationRefMapper, ordinary: int | None,
+) -> bool:
+    """Whether a server read is worth its place: the passages that must stay beside it fit an ordinary turn's
+    evidence, and the room they leave the read is at least an ordinary fetch (`whole_read_room`). Measured on a copy
+    of the mapper, so no id is minted for a turn that will not read."""
+    from app.agents.agent_loop.private_turn import evidence_share, whole_read_room
+    from app.ai_mode.tokens import estimate_tokens
+
+    must = passages_from_units(ordered[:lead], records, mapper.copy(), max_tokens=None)
+    if len(must) < lead or sum(p.tokens for p in must) > (ordinary or 0):
+        return False
+    share = evidence_share(context, goal.request_text(), whole_read=True)
+    shown = passages_from_units(
+        ordered, records, mapper.copy(), max_tokens=share, first_max_tokens=ordinary, keep=lead, trim_first=True,
+    )
+    placed = estimate_tokens(goal.request_text()) + estimate_tokens(_evidence_message(notes, shown, ""))
+    room = whole_read_room(context, placed)
+    return room is None or room >= (turn_profile(context).budget.fetch_tokens or 0)
+
+
 def _shows_part(context: AgentContext, passages: list[ShownPassage], mapper: CitationRefMapper) -> bool:
     """Whether the passages shown leave out blocks of a record they come from (`analyze_coverage`); a record whose
     blocks are not known counts as whole, so no note is added on a guess."""
@@ -977,15 +1060,20 @@ def _apply_private_prefetch(
         units = prefetch_result.ranked_results or prefetch_result.final_results
         records = prefetch_result.virtual_record_id_to_result
         ordinary = evidence_share(context, goal.request_text())
+        titles = _unit_titles(units, records)
         if fixed_tools and context.needs_whole_document:
             # Judged on the whole retrieval, before the evidence gives way to the read.
-            target = _whole_read_target(goal.request_text(), _unit_records(units), _unit_titles(units, records))
-        ordered, lead = _read_turn_order(units, target) if target else (units, 1)
-        if target and lead > 1 and sum(
-            p.tokens for p in passages_from_units(ordered[:lead], records, mapper.copy(), max_tokens=None)
-        ) > (ordinary or 0):
-            # The passages that must stay beside the read do not fit an ordinary turn's evidence: no read.
-            target, ordered, lead = None, units, 1
+            target = _whole_read_target(goal.request_text(), _unit_records(units), titles)
+        ordered, lead = units, 1
+        if target:
+            ordinary_count = len(passages_from_units(
+                units, records, mapper.copy(), max_tokens=ordinary, first_max_tokens=ordinary, trim_first=True,
+            ))
+            named = _named_records(goal.request_text(), titles)
+            ordered, lead = _read_turn_order(units, target, ordinary_count, named)
+            target = _read_fits(context, goal, notes, ordered, lead, records, mapper, ordinary) and target
+            if not target:
+                ordered, lead = units, 1
         share = evidence_share(context, goal.request_text(), whole_read=True) if target else ordinary
         # The passages that must show (at least one; beside a read, the best of every large record) fit first; the
         # read takes what is left.

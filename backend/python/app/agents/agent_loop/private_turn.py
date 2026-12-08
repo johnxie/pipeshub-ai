@@ -122,6 +122,23 @@ def evidence_ref_of_records(context: AgentContext | Any) -> dict[str, str]:  # n
     return refs
 
 
+def whole_read_room(context: AgentContext | Any, placed_tokens: int) -> int | None:  # noqa: ANN401
+    """What a whole-record read could use with ``placed_tokens`` in the person's message: `whole_fetch_tokens`,
+    within the low-water room of the messages' budget less the history (`fetch_tokens_left`'s room, before any
+    read). None when the turn has no such budget."""
+    profile = turn_profile(context)
+    state = getattr(context, "tool_state", None) or {}
+    room = state.get(MESSAGE_BUDGET_STATE_KEY)
+    size = whole_fetch_tokens(profile.budget)
+    if not profile.private or size is None or room is None:
+        return None
+    from app.agent_loop_lib.context.watermark import LOW_WATER_FRACTION
+
+    kept = int(int(room) * (1 - LOW_WATER_FRACTION))
+    history = int(state.get(HISTORY_TOKENS_STATE_KEY) or 0)
+    return max(0, min(size, kept - history - placed_tokens - _TURN_FRAMING_TOKENS))
+
+
 def fetch_tokens_left(context: AgentContext | Any, *, whole: bool = False) -> int | None:  # noqa: ANN401
     """How many tokens one fetch_record result may use now. An ordinary read: what is left of the turn's fetch
     reserve, which the prefetched evidence never uses (`evidence_share` keeps it free). A whole-record read: up to
@@ -289,5 +306,5 @@ __all__ = [
     "PARTIAL_EVIDENCE_STATE_KEY", "PARTIAL_READ_STATE_KEY", "PLACED_TOKENS_STATE_KEY", "PROFILE_STATE_KEY",
     "SHOWN_STATE_KEY", "WHOLE_READ_FALLBACK_STATE_KEY", "WHOLE_READ_TARGET_STATE_KEY",
     "answered_from_part", "evidence_share", "fetch_chars_within", "fetch_tokens_left", "note_fetch_spent", "private_stream_text",
-    "record_ids_for_refs", "seed_private_history", "shown_record_ids", "turn_profile", "whole_fetch_tokens", "with_partial_note",
+    "record_ids_for_refs", "seed_private_history", "shown_record_ids", "turn_profile", "whole_fetch_tokens", "whole_read_room", "with_partial_note",
 ]

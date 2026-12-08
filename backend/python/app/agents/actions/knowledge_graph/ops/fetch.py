@@ -13,6 +13,7 @@ import dataclasses
 import json
 import logging
 import os
+import re
 from typing import TYPE_CHECKING, Any
 
 from app.agents.actions.knowledge_graph.ops.scope import ids_outside_scope
@@ -330,9 +331,7 @@ async def execute_fetch_record(
         return output, mapper
 
     def as_refs(text: str) -> str:
-        for record_id, ref in refs.items():
-            text = text.replace(record_id, ref)
-        return text
+        return _ids_as_refs(text, refs)
 
     data = output.data
     if isinstance(data, str):
@@ -342,6 +341,28 @@ async def execute_fetch_record(
                 for p in data]
     error = as_refs(output.error) if isinstance(output.error, str) else output.error
     return dataclasses.replace(output, data=data, error=error), mapper
+
+
+# Spans a record id is left alone in: a link (renaming the id there would break it) and code, inline or fenced.
+_KEEP_AS_IS_RE = re.compile(r"```.*?```|`[^`\n]*`|\b[a-z][a-z0-9+.\-]*://[^\s<>\"'`)\]]+", re.IGNORECASE | re.DOTALL)
+
+
+def _ids_as_refs(text: str, refs: dict[str, str]) -> str:
+    """``text`` with each whole record id of ``refs`` (not one inside a longer id: "rec-1" in "rec-12") replaced by
+    its ref, outside links and code."""
+    if not refs:
+        return text
+    ids = re.compile(
+        r"(?<![\w-])(" + "|".join(re.escape(i) for i in sorted(refs, key=len, reverse=True)) + r")(?![\w-])"
+    )
+    out: list[str] = []
+    last = 0
+    for keep in _KEEP_AS_IS_RE.finditer(text):
+        out.append(ids.sub(lambda m: refs[m.group(1)], text[last:keep.start()]))
+        out.append(keep.group(0))
+        last = keep.end()
+    out.append(ids.sub(lambda m: refs[m.group(1)], text[last:]))
+    return "".join(out)
 
 
 async def _execute_fetch_record(

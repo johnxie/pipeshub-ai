@@ -20,6 +20,8 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
+import regex
+
 from app.ai_mode.tokens import estimate_tokens
 from app.modules.retrieval.context.ranking import overlap_scores
 from app.modules.retrieval.context.units import unit_children
@@ -91,9 +93,27 @@ _MIN_TRIMMED_TOKENS: Final = 40
 _TRIM_MARK: Final = " …"
 
 
+# How far back a cut looks for a space before it settles for a character boundary (scripts written without spaces).
+_TRIM_WORD_WINDOW: Final = 80
+
+
+def _clean_cut(text: str, end: int) -> int:
+    """``end`` moved back to a boundary a reader sees as one: the last space within reach, else the last grapheme
+    cluster boundary (never between a letter and its vowel sign, inside a conjunct or an emoji sequence)."""
+    space = text.rfind(" ", max(0, end - _TRIM_WORD_WINDOW), end + 1)
+    if space > 0:
+        return space
+    boundary = 0
+    for cluster in regex.finditer(r"\X", text[: end + _TRIM_WORD_WINDOW]):
+        if cluster.end() > end:
+            break
+        boundary = cluster.end()
+    return boundary
+
+
 def _trimmed(ref: str, title: str, text: str, max_tokens: int) -> str | None:
-    """The longest start of ``text`` whose rendered passage (with a trim mark) fits ``max_tokens``; None when even a
-    useful start does not fit."""
+    """The longest start of ``text``, cut at a word or grapheme boundary, whose rendered passage (with a trim mark)
+    fits ``max_tokens``; None when even a useful start does not fit."""
     low, high = 0, len(text)
     while low < high:
         mid = (low + high + 1) // 2
@@ -101,7 +121,7 @@ def _trimmed(ref: str, title: str, text: str, max_tokens: int) -> str | None:
             low = mid
         else:
             high = mid - 1
-    kept = text[:low].rstrip()
+    kept = text[: _clean_cut(text, low)].rstrip() if low < len(text) else text
     if not kept or estimate_tokens(kept) < _MIN_TRIMMED_TOKENS:
         return None
     return kept + _TRIM_MARK

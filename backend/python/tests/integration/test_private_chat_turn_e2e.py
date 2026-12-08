@@ -1130,3 +1130,72 @@ class TestAPassageLargerThanTheShare:
         assert re.match(r'id="ref\d+" title="Management Action Plan"', first)
         assert "Action 3:" in first
         assert _prompt_tokens(model.calls[0], model.tool_dicts[0]) <= CPU.max_prompt_tokens
+
+
+class TestAReadOnlyWhereItFits:
+    """A server read goes ahead only when the passages that must stay beside it fit an ordinary turn's evidence and
+    leave the read at least an ordinary fetch; otherwise the turn is an ordinary one, with the hint."""
+
+    SUMMARY = "Summarize the management action plan."
+
+    @pytest.fixture(autouse=True)
+    def _gate(self) -> Any:  # noqa: ANN401
+        _RecordingGate.asked = []
+        with patch("app.utils.fetch_full_record.RecordReadGate", _RecordingGate):
+            yield
+
+    async def test_passages_that_must_stay_and_do_not_fit_mean_no_read(self) -> None:
+        from app.agents.chat_modes.setup import WHOLE_DOCUMENT_HINT
+
+        # 470-token passages; A 60 %, the plan's best two lead an ordinary turn; B and C hold 20 % each and must stay
+        # beside a read: three passages, more than the ordinary share holds.
+        specs = "AAAAAABBCC"
+        model = _Model()
+        await _turn({"query": self.SUMMARY, "chatMode": "internal_search"}, model,
+                    prefetch=_sized_prefetch_three(specs, 260))
+        human = _humans(model.calls[0])[-1]
+        assert _RecordingGate.asked == [] and human.endswith(WHOLE_DOCUMENT_HINT)
+
+    async def test_no_room_for_a_useful_read_means_no_read(self) -> None:
+        from app.agents.chat_modes.setup import WHOLE_DOCUMENT_HINT
+
+        model = _Model()
+        await _turn({"query": self.SUMMARY, "chatMode": "internal_search",
+                     "previousConversations": TestARealSizedCpuTurn()._history()}, model,
+                    prefetch=_sized_prefetch("AAAAAAAA", 260))
+        human = _humans(model.calls[0])[-1]
+        assert _RecordingGate.asked == [] and human.endswith(WHOLE_DOCUMENT_HINT)
+        assert human.count("<doc id=") >= 1
+
+    async def test_a_record_named_by_an_alias_is_still_shown_beside_the_read(self) -> None:
+        # The title rule cannot see "TW"; the audit report is among what an ordinary turn shows, so it stays.
+        model = _Model()
+        await _turn({"query": "Summarize the management action plan and the IAR.", "chatMode": "internal_search"},
+                    model, prefetch=_sized_prefetch("AAAABAAAA", 70))
+        human = _humans(model.calls[0])[-1]
+        assert _RecordingGate.asked == [["rec-plan-0009"]]
+        assert "B" in _shown_records(human)
+
+
+def _sized_prefetch_three(order: str, words: int) -> Any:  # noqa: ANN401
+    """`_sized_prefetch` with a third record (C, "Steering Committee Minutes")."""
+    inner = _sized_prefetch(order.replace("C", "B"), words)
+
+    async def prefetch(**kwargs: Any) -> PrefetchResult:  # noqa: ANN401
+        result = await inner(**kwargs)
+        c_rid, c_name, c_vr = "rec-minutes-0011", "Steering Committee Minutes", "vr-minutes"
+        units = list(result.final_results)
+        for i, key in enumerate(order):
+            if key == "C":
+                unit = dict(units[i])
+                unit.update({"virtual_record_id": c_vr, "block_web_url": fx.build_block_web_url(fx.FRONTEND, c_rid, i),
+                             "metadata": {"recordId": c_rid, "recordName": c_name}})
+                units[i] = unit
+        records = {**result.virtual_record_id_to_result, c_vr: {
+            **result.virtual_record_id_to_result["vr-audit"], "id": c_rid, "record_name": c_name, "virtual_record_id": c_vr,
+        }}
+        return PrefetchResult(formatted_context="shown", final_results=units, virtual_record_id_to_result=records,
+                              tool_records=list(records.values()), citation_ref_mapper=result.citation_ref_mapper,
+                              is_empty=False, ranked_results=units)
+
+    return prefetch

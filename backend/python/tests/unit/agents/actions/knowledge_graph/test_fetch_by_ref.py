@@ -373,7 +373,10 @@ class TestAWholeReadsRoom:
         assert fetch_tokens_left(context, whole=True) == CPU_FETCH
 
     def test_a_server_read_shrinks_the_evidence_and_never_the_history(self) -> None:
-        from app.agents.agent_loop.private_turn import WHOLE_TURN_EVIDENCE_FLOOR_TOKENS, evidence_share
+        from app.agents.agent_loop.private_turn import (
+            WHOLE_TURN_EVIDENCE_FLOOR_TOKENS,
+            evidence_share,
+        )
 
         request = "List every obligation in the register."
         ordinary = evidence_share(self._context(2_400, history=1_200, whole=True), request)
@@ -465,3 +468,38 @@ class TestARepeatedWholeRead:
         text, structured = await self._read(context, [record], ["rec-b"], whole_record=True)
         assert text != REPEAT_WHOLE_READ_NOTE
         structured.coroutine.assert_awaited_once()
+
+
+class TestRecordIdsAsRefs:
+    """On a fixed-tool turn a fetch result names each record the evidence showed by its ref: whole ids only, never
+    one inside a longer id, and never inside a link or code, which keep their bytes."""
+
+    @staticmethod
+    def _rewrite(text: str, refs: dict[str, str]) -> str:
+        from app.agents.actions.knowledge_graph.ops.fetch import _ids_as_refs
+
+        return _ids_as_refs(text, refs)
+
+    def test_a_short_id_is_not_replaced_inside_a_longer_one(self) -> None:
+        refs = {"rec-1": "ref1", "rec-2": "ref2"}
+        assert self._rewrite("the salary file is rec-12; see rec-1 and rec-2.", refs) == (
+            "the salary file is rec-12; see ref1 and ref2."
+        )
+        assert self._rewrite("rec-1x rec-1-b xrec-1 (rec-1)", refs) == "rec-1x rec-1-b xrec-1 (ref1)"
+
+    def test_both_ids_when_both_are_known(self) -> None:
+        refs = {"rec-1": "ref1", "rec-12": "ref5"}
+        assert self._rewrite("rec-12 and rec-1", refs) == "ref5 and ref1"
+
+    def test_links_and_code_keep_their_bytes(self) -> None:
+        refs = {"rec-1": "ref1"}
+        text = ("Record ID: rec-1. https://app.test/record/rec-1/preview#blockIndex=3 and `fetch('rec-1')` and\n"
+                "```\nload(\"rec-1\")\n```\nthen rec-1.")
+        assert self._rewrite(text, refs) == (
+            "Record ID: ref1. https://app.test/record/rec-1/preview#blockIndex=3 and `fetch('rec-1')` and\n"
+            "```\nload(\"rec-1\")\n```\nthen ref1."
+        )
+
+    def test_uuid_ids(self) -> None:
+        a, c = "0b1f9c1e-1111-4a2b-8c3d-000000000001", "0b1f9c1e-1111-4a2b-8c3d-000000000009"
+        assert self._rewrite(f"Record ID: {a}; see also {c}.", {a: "ref3"}) == f"Record ID: ref3; see also {c}."

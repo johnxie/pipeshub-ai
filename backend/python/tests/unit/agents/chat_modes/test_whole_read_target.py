@@ -60,7 +60,7 @@ def test_comparison_wording_has_no_target(request_text: str) -> None:
     assert _whole_read_target(request_text, ["a"] * 10) is None
 
 
-# QA's single-document requests (round 2): with one record retrieved, every one is that record's read.
+# Single-document requests: with one record retrieved, every one is that record's read.
 SINGLE = [
     "Summarize the report's plan section.", "Summarize the VBI Group Policy Manual 2027.",
     "Summarize the Employee Handbook policy.", "List every item in the Annual Budget Report.",
@@ -91,7 +91,7 @@ def test_a_single_document_request_gets_its_read(request_text: str) -> None:
     assert _whole_read_target(request_text, ["r1"] * 10, {"r1": "Retrieved Document"}) == "r1"
 
 
-# QA's multi-document requests (round 2), each over a retrieval holding both documents.
+# Multi-document requests, each over a retrieval holding both documents.
 MULTI = [
     ("Summarize the plan and the report.", "Project Plan", "Audit Report"),
     ("Compare the policy with the manual.", "Travel Policy", "Staff Manual"),
@@ -108,7 +108,7 @@ def test_a_multi_document_request_has_no_target(request_text: str, first: str, s
     assert _whole_read_target(request_text, _order(spec), {"a": first, "b": second}) is None
 
 
-# QA's title pairs (round 2), English and Hinglish: a request naming both retrieved records reads neither.
+# Title pairs, English and Hinglish: a request naming both retrieved records reads neither.
 TITLE_PAIRS = [
     "Summarize Harbourline and Tidewatch.",
     "Give me an overview of Harbourline as well as Tidewatch.",
@@ -132,13 +132,49 @@ TITLES = {"a": "Harbourline Services Overview", "b": "Tidewatch Programme Notes"
 
 @pytest.mark.parametrize("request_text", TITLE_PAIRS)
 @pytest.mark.parametrize("spec", ["7A3B", "7A1B"])
-def test_a_request_naming_two_retrieved_titles_has_no_target(request_text: str, spec: str) -> None:
+def test_a_request_joining_two_retrieved_titles_has_no_target(request_text: str, spec: str) -> None:
     assert _whole_read_target(request_text, _order(spec), TITLES) is None
+
+
+@pytest.mark.parametrize(("request_text", "titles", "expected"), [
+    # A neighbour's word inside the target's phrase does not make two documents; the target is still read.
+    ("Summarize the leave section of the employee handbook.",
+     {"a": "Employee Handbook", "b": "Leave Policy", "c": "Handbook FAQ"}, "a"),
+    ("List all the KPIs in the performance report.",
+     {"a": "Performance Report H1", "b": "KPI Glossary", "c": "Performance Review Guide"}, "a"),
+    ("Summarize the client onboarding checklist.",
+     {"a": "Onboarding Checklist", "b": "Client FAQ", "c": "Onboarding Plan"}, "a"),
+    # Named more strongly than the target: two documents, or the other one.
+    ("Summarize Harbourline and the Tidewatch notes.", TITLES, None),
+    # Not naming the target at all, but a neighbour.
+    ("Summarize the Tidewatch programme notes.", TITLES, None),
+])
+def test_how_strongly_and_how_a_neighbour_is_named_decides(
+    request_text: str, titles: dict[str, str], expected: str | None,
+) -> None:
+    assert _whole_read_target(request_text, _order("7A2B1C"), titles) == expected
+    if expected:
+        named = _named_records(request_text, titles)
+        ordered, lead = _read_turn_order(_units("aaaaaaabbc"), "a", 1, named)
+        assert {u["metadata"]["recordId"] for u in ordered[:lead]} >= named, "a named record stays beside the read"
 
 
 def test_a_request_naming_another_record_than_the_top_has_no_target() -> None:
     assert _whole_read_target("Summarize the Tidewatch programme notes.", _order("7A1B"), TITLES) is None
     assert _whole_read_target("Summarize the Harbourline services overview.", _order("7A1B"), TITLES) == "a"
+
+
+def _compares(request_text: str) -> bool:
+    from app.agents.chat_modes.setup import _MULTI_TARGET_RE
+
+    return bool(_MULTI_TARGET_RE.search(request_text))
+
+
+def _units(spec: str) -> list[dict]:
+    return [
+        {"block_web_url": f"https://app.test/record/{r}/preview#blockIndex={i}", "metadata": {"recordId": r}}
+        for i, r in enumerate(spec)
+    ]
 
 
 @pytest.mark.parametrize(("request_text", "titles", "named"), [
@@ -167,13 +203,128 @@ def test_the_records_are_the_whole_retrieval_one_per_block_link() -> None:
 
 
 def test_a_read_turn_leads_with_the_best_passage_of_every_large_record() -> None:
-    units = [
-        {"block_web_url": f"https://app.test/record/{r}/preview#blockIndex={i}", "metadata": {"recordId": r}}
-        for i, r in enumerate("aaaaaabbbc")
-    ]
-    ordered, lead = _read_turn_order(units, "a")
-    # a is the target; b holds 30 % (kept); c holds 10 % (not kept).
-    assert lead == 2
+    units = _units("aaaaaabbbc")
+    ordered, lead = _read_turn_order(units, "a", 1)
+    # a is the target; b holds 30 % (kept); c holds 10 % and is not in the first passage (not kept).
     assert [u["metadata"]["recordId"] for u in ordered[:lead]] == ["a", "b"]
     assert ordered[1] is units[6], "b's best passage"
     assert len(ordered) == len(units)
+
+
+@pytest.mark.parametrize(("spec", "top_n", "named", "lead"), [
+    # Every other record among the passages an ordinary turn shows keeps its best passage, whatever its share.
+    ("aaaaaaaaab", 10, set(), ["a", "b"]),
+    ("aaabaaacad", 8, set(), ["a", "b", "c"]),
+    ("aaabaaacad", 5, set(), ["a", "b"]),
+    ("aaabaaacad", 3, set(), ["a"]),
+    # A record the request names keeps its best passage too, wherever it ranks.
+    ("aaaaaaaaab", 3, {"b"}, ["a", "b"]),
+])
+def test_no_record_an_ordinary_turn_would_show_is_hidden_by_the_read(
+    spec: str, top_n: int, named: set[str], lead: list[str],
+) -> None:
+    ordered, count = _read_turn_order(_units(spec), "a", top_n, named)
+    assert [u["metadata"]["recordId"] for u in ordered[:count]] == lead
+
+
+@pytest.mark.parametrize(("request_text", "titles", "named"), [
+    # Versions stay one word.
+    ("List all changes in release notes 4.1 and 4.2.", {"a": "Release Notes 4.1", "b": "Release Notes 4.2"}, {"a", "b"}),
+    ("Summarize release notes 4.2.", {"a": "Release Notes 4.2", "b": "Release Notes 4.1"}, {"a"}),
+    ("Summarize the security standard v3.", {"a": "Security Standard v3", "b": "Security Standard v2"}, {"a"}),
+    # A title of function words only is named by them.
+    ("Summarize the plan and the summary.", {"a": "Plan", "b": "Summary"}, {"a", "b"}),
+    ("Summarize the notes.", {"a": "Notes", "b": "Plan"}, {"a"}),
+    # Devanagari titles keep their vowel signs and conjuncts; Hinglish and mixed-script requests name them.
+    ("नीति पुस्तिका aur यात्रा नीति dono ka summary do.", {"a": "नीति पुस्तिका 2026", "b": "यात्रा नीति"}, {"a", "b"}),
+    ("Summarize नीति पुस्तिका and यात्रा नीति.", {"a": "नीति पुस्तिका 2026", "b": "यात्रा नीति"}, {"a", "b"}),
+    ("यात्रा नीति ka poora summary do.", {"a": "यात्रा नीति", "b": "खर्च नीति"}, {"a"}),
+    ("Summarize the travel policy (यात्रा नीति).", {"a": "Travel Policy", "b": "यात्रा नीति"}, {"a", "b"}),
+    ("Kelpie K5 manual ka poora summary do.", {"a": "Kelpie K5 Manual", "b": "Kelpie K7 Manual"}, {"a"}),
+    # A word every title shares names none.
+    ("Summarize the Kelpie manual.", {"a": "Kelpie K5 Manual", "b": "Kelpie K7 Manual"}, set()),
+])
+def test_titles_are_matched_by_whole_words_in_any_script(
+    request_text: str, titles: dict[str, str], named: set[str],
+) -> None:
+    assert _named_records(request_text, titles) == named
+
+
+def test_a_devanagari_title_has_words() -> None:
+    from app.agents.chat_modes.setup import _title_tokens
+
+    assert _title_tokens("यात्रा नीति") == {"यात्रा", "नीति"}
+    assert _title_tokens("Release Notes 4.1") == {"release", "note", "4.1"}
+    assert _title_tokens("Summary") == {"summary"}
+
+
+# Single-document requests, each over its title and two neighbours at 7/2/1. The read is lost
+# only for the three ambiguous requests below.
+SINGLE_R3 = [
+    ("Summarize the Policy Manual 2027.", "Policy Manual 2027", ["Policy Manual 2026", "Travel Policy"]),
+    ("List every rule in the travel policy.", "Travel Policy", ["Expense Policy", "Policy Manual 2027"]),
+    ("Summarize the Q4 report.", "Q4 Report", ["Q3 Report", "Q4 Board Pack"]),
+    ("Give me a full summary of the onboarding plan.", "Onboarding Plan", ["Onboarding Notes", "Offboarding Plan"]),
+    ("Summarize the plan.", "Plan", ["Notes", "Summary"]),
+    ("Summarize the notes from the plan review.", "Plan Review Notes", ["Plan", "Review Checklist"]),
+    ("List all action items in the incident postmortem for the outage.", "Outage Postmortem",
+     ["Incident Runbook", "Outage Timeline"]),
+    ("Summarize the security standard.", "Security Standard v3", ["Security Standard v2", "Security FAQ"]),
+    ("List all the risks in the Tidewatch risk register.", "Tidewatch Risk Register",
+     ["Tidewatch Programme Notes", "Risk Policy"]),
+    ("Summarize the Kelpie K5 manual.", "Kelpie K5 Manual", ["Kelpie K7 Manual", "Kelpie Field Log"]),
+    ("Summarize the budget for FY27.", "Budget FY27.xlsx", ["Budget FY26.xlsx", "FY27 Roadmap"]),
+    ("Summarize release notes 4.2.", "Release Notes 4.2", ["Release Notes 4.1", "Upgrade Guide"]),
+    ("Give me an overview of the employee handbook's leave section.", "Employee Handbook", ["Leave Policy", "Handbook FAQ"]),
+    ("Summarize the leave section of the employee handbook.", "Employee Handbook", ["Leave Request Form", "Benefits Guide"]),
+    ("List every clause in the Ostrava supply agreement.", "Ostrava Supply Agreement", ["Ostrava Supply Terms", "Supplier Code"]),
+    ("Summarize the board minutes from March.", "Board Minutes March", ["Board Minutes February", "Board Pack March"]),
+    ("Summarize the March board pack.", "Board Pack March", ["Board Minutes March", "Board Pack February"]),
+    ("Summarize the sales deck.", "Sales Deck 2026", ["Sales Playbook", "Marketing Deck"]),
+    ("Summarize all the terms of the NDA.", "Mutual NDA", ["NDA Template", "MSA"]),
+    ("List all the KPIs in the performance report.", "Performance Report H1", ["KPI Glossary", "Performance Review Guide"]),
+    ("Summarize the data retention policy.", "Data Retention Policy", ["Data Classification Policy", "Retention Schedule"]),
+    ("Summarize the vendor security questionnaire.", "Vendor Security Questionnaire", ["Vendor List", "Security Policy"]),
+    ("Summarize the design doc for search.", "Search Design Doc", ["Search Runbook", "Design Review Notes"]),
+    ("Summarize the API changelog.", "API Changelog", ["API Reference", "Changelog Process"]),
+    ("Summarize the client onboarding checklist.", "Onboarding Checklist", ["Client FAQ", "Onboarding Plan"]),
+    ("Give me a complete summary of the audit.", "Internal Audit 2026", ["Audit Charter", "Audit Findings Tracker"]),
+    ("Summarize the summary of findings.", "Summary of Findings", ["Findings Tracker", "Executive Summary"]),
+    ("Summarize the executive summary.", "Executive Summary", ["Summary of Findings", "Board Pack"]),
+    ("Summarize the notes.", "Notes", ["Plan", "Minutes"]),
+    ("Summarize the meeting notes from the Atlas kickoff.", "Atlas Kickoff Notes", ["Atlas Plan", "Kickoff Template"]),
+    ("Summarize the Atlas plan's milestones.", "Atlas Plan", ["Atlas Kickoff Notes", "Milestone Tracker"]),
+    ("Summarize the Harbourline services overview.", "Harbourline Services Overview",
+     ["Harbourline Pricing", "Services Catalogue"]),
+    ("Summarize the pricing.", "Harbourline Pricing", ["Harbourline Services Overview", "Pricing Policy"]),
+    ("Summarize यात्रा नीति.", "यात्रा नीति", ["नीति पुस्तिका 2026", "खर्च नीति"]),
+    ("यात्रा नीति ka poora summary do.", "यात्रा नीति", ["नीति पुस्तिका 2026", "खर्च नीति"]),
+    ("Summarize the travel policy (यात्रा नीति).", "Travel Policy", ["यात्रा नीति", "Expense Policy"]),
+    ("Summarise the 2027 travel policy.", "Travel Policy 2027", ["Travel Policy 2026", "Expense Policy 2027"]),
+    ("Summarize the contract with Acme.", "Acme MSA", ["Acme SOW", "Contract Template"]),
+    ("Summarize the Acme statement of work.", "Acme SOW", ["Acme MSA", "Statement Template"]),
+    ("List every task in the migration runbook.", "Migration Runbook", ["Migration Plan", "Runbook Index"]),
+    ("Summarize the slides from the all hands.", "All Hands Q3 Slides", ["All Hands Q2 Slides", "Q3 Report"]),
+    ("Summarize the Q3 all hands slides.", "All Hands Q3 Slides", ["All Hands Q2 Slides", "Q3 Report"]),
+    ("Summarize the post-incident review.", "Post-Incident Review INC-2291", ["Incident Review Template", "INC-2291 Timeline"]),
+    ("Summarize INC-2291.", "Post-Incident Review INC-2291", ["INC-2291 Timeline", "Incident Review Template"]),
+    ("Summarize the readme.", "README.md", ["CONTRIBUTING.md", "CHANGELOG.md"]),
+]
+# The requests that still get no read, each for a stated reason (the true ambiguous cases).
+AMBIGUOUS_R3 = {
+    # Names the neighbour titled "यात्रा नीति" by two of its words, the target "Travel Policy" by one.
+    "Summarize the travel policy (यात्रा नीति).",
+    # Names only a neighbour ("Contract Template", "Statement Template"); the target "Acme MSA" / "Acme SOW" is
+    # asked for by an alias the title does not hold.
+    "Summarize the contract with Acme.",
+    "Summarize the Acme statement of work.",
+}
+
+
+def test_single_document_false_negatives_are_the_ambiguous_ones() -> None:
+    lost = {
+        request for request, top, neighbours in SINGLE_R3
+        if _whole_read_target(request, ["top"] * 7 + ["n0"] * 2 + ["n1"],
+                              {"top": top, **{f"n{i}": t for i, t in enumerate(neighbours)}}) is None
+    }
+    assert lost == AMBIGUOUS_R3, sorted(lost ^ AMBIGUOUS_R3)
