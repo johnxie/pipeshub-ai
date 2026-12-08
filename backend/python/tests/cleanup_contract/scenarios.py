@@ -854,7 +854,11 @@ async def taxonomy_write_with_a_racing_delete(ctx: Ctx, w: World) -> None:
     connection once the write holds the record (the lock comes before the hub edges). Either the delete lands first and the write
     fails "not found" with nothing committed, or it waits on the lock, the write commits, and the delete then removes the record
     with every edge it has, the taxonomy edges the committed write added included. A delete that meets the store's lock timeout
-    or deadlock detection is retried by its caller, as the deletion jobs do."""
+    or deadlock detection is retried by its caller, as the deletion jobs do.
+
+    Where each backend was observed (throwaway stores): ArangoDB blocks the delete on the writer's lock (two lock timeouts, then it completes after
+    the commit); Neo4j's delete never blocked: it committed first and the write then failed "not found", so Neo4j's lock ordering is not
+    exercised as a lock wait here, only the end state (no record, no edge) is."""
     import asyncio
     import logging
     import threading
