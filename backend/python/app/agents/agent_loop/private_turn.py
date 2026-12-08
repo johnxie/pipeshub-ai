@@ -366,7 +366,8 @@ _PARTIAL_NOTE_COUNTED: Final = (
 _PARTIAL_NOTE: Final = PARTIAL_ANSWER_NOTE + ". A full-document answer for a long file needs {needs}._"
 # What a full-document answer needs, by the profile the turn runs: cpu's compact needs a GPU mode, gpu_small's
 # compact_plus a larger model.
-_NEEDS: Final = {"compact": "a GPU AI mode", "compact_plus": "a larger model"}
+# What a full-document answer needs, by mode: cpu has no GPU; gpu_small has one, but a small model.
+_NEEDS: Final = {"cpu": "a GPU AI mode", "gpu_small": "a larger model"}
 # The sections of the record a partial answer was read from, shown and in all (`note_partial_coverage`).
 PARTIAL_COVERAGE_STATE_KEY: Final = "private_partial_coverage"
 
@@ -388,7 +389,8 @@ def answered_from_part(context: AgentContext | Any) -> bool:  # noqa: ANN401
 def partial_answer_note(context: AgentContext | Any) -> str:  # noqa: ANN401
     """The fixed note: the parts read (N of M sections when known) and what a full-document answer needs."""
     state = getattr(context, "tool_state", None) or {}
-    needs = _NEEDS.get(turn_profile(context).prompt_profile, _NEEDS["compact"])
+    resolved = turn_profile(context).resolved
+    needs = _NEEDS.get(resolved.mode if resolved is not None else "", "a larger model")
     counts = state.get(PARTIAL_COVERAGE_STATE_KEY)
     if counts and counts[1] > counts[0]:
         return _PARTIAL_NOTE_COUNTED.format(shown=counts[0], total=counts[1], needs=needs)
