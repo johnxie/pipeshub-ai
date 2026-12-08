@@ -9,6 +9,7 @@ built fresh per call from live ``tool_state`` without duplicating the body.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import os
@@ -310,6 +311,42 @@ def _showing_note(record: dict[str, Any], outcome: Any, *, whole: bool = False) 
 async def execute_fetch_record(
     *,
     context: "AgentContext",
+    record_ids: list[str] | str,
+    **kwargs: Any,  # noqa: ANN401 - `_execute_fetch_record`'s keywords
+) -> tuple["ToolOutput", Any]:
+    """Fetch one or more records end-to-end (`_execute_fetch_record`). On a fixed-tool Private turn the result names
+    each record this turn's evidence showed by its citation id, not its record id: the evidence carries refs only,
+    and a continuation hint must name a call the turn accepts."""
+    from app.agents.agent_loop.private_turn import (
+        evidence_ref_of_records,
+        fixed_tool_turn,
+    )
+
+    output, mapper = await _execute_fetch_record(context=context, record_ids=record_ids, **kwargs)
+    if not fixed_tool_turn(context):
+        return output, mapper
+    refs = evidence_ref_of_records(context)
+    if not refs:
+        return output, mapper
+
+    def as_refs(text: str) -> str:
+        for record_id, ref in refs.items():
+            text = text.replace(record_id, ref)
+        return text
+
+    data = output.data
+    if isinstance(data, str):
+        data = as_refs(data)
+    elif isinstance(data, list):
+        data = [p.model_copy(update={"text": as_refs(p.text)}) if isinstance(getattr(p, "text", None), str) else p
+                for p in data]
+    error = as_refs(output.error) if isinstance(output.error, str) else output.error
+    return dataclasses.replace(output, data=data, error=error), mapper
+
+
+async def _execute_fetch_record(
+    *,
+    context: "AgentContext",
     virtual_records: dict[str, Any],
     citation_ref_mapper: Any,  # noqa: ANN401
     record_ids: list[str] | str,
@@ -451,9 +488,10 @@ async def execute_fetch_record(
     # A Private mode reads within what the turn has left, a whole read with more room (None: today's sizing).
     private_tokens = fetch_tokens_left(context, whole=wants_everything)
     read_whole: set[str] = context.tool_state.setdefault(WHOLE_READ_RECORDS_KEY, set()) if private_tokens is not None else set()
-    if wants_everything and read_whole:
+    if wants_everything and read_whole and start_block == 0 and not start_block_sent:
         # A second whole read of a record shows what the first one did (same order or ranking, less room): a small
-        # model repeats the call instead of answering. Records not read whole yet are still read.
+        # model repeats the call instead of answering. Records not read whole yet are still read, and a read the
+        # model aims (a start block, even 0: in order after a ranked read) is not a repeat.
         record_ids = [record_id for record_id in record_ids if record_id not in read_whole]
         if not record_ids:
             return ToolOutput(success=True, data=REPEAT_WHOLE_READ_NOTE), citation_ref_mapper

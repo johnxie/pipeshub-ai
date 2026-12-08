@@ -105,6 +105,21 @@ def whole_fetch_tokens(budget: EndpointBudget) -> int | None:
     return max(budget.full_fetch_tokens or 0, budget.fetch_tokens)
 
 
+def evidence_ref_of_records(context: AgentContext | Any) -> dict[str, str]:  # noqa: ANN401
+    """For each record this turn's evidence showed, the first citation id it was shown under: what a fetch result
+    names it by on a fixed-tool turn, so the prompt carries refs, not record ids."""
+    state = getattr(context, "tool_state", None) or {}
+    mapper = state.get("citation_ref_mapper")
+    url_to_ref = mapper.url_to_ref if mapper is not None else {}
+    refs: dict[str, str] = {}
+    for unit in state.get("final_results") or ():
+        record_id = ((unit or {}).get("metadata") or {}).get("recordId")
+        ref = url_to_ref.get((unit or {}).get("block_web_url"))
+        if record_id and ref:
+            refs.setdefault(str(record_id), ref)
+    return refs
+
+
 def fetch_tokens_left(context: AgentContext | Any, *, whole: bool = False) -> int | None:  # noqa: ANN401
     """How many tokens one fetch_record result may use now. An ordinary read: what is left of the turn's fetch
     reserve, which the prefetched evidence never uses (`evidence_share` keeps it free). A whole-record read: up to
@@ -141,12 +156,13 @@ _TURN_FRAMING_TOKENS: Final = 64
 WHOLE_TURN_EVIDENCE_FLOOR_TOKENS: Final = 300
 
 
-def evidence_share(context: AgentContext | Any, request_text: str) -> int | None:  # noqa: ANN401
+def evidence_share(context: AgentContext | Any, request_text: str, *, whole_read: bool = False) -> int | None:  # noqa: ANN401
     """Tokens this turn's prefetched evidence may use: the mode's evidence budget, made smaller when the messages'
     budget (the prompt cap less the system prompt and tools) cannot hold the replayed history, this request, the
-    evidence and the fetch reserve. A turn that needs whole documents, on a fixed-tool profile, reserves a
-    whole-record read (`whole_fetch_tokens`) within the low-water room in place of an ordinary fetch. Evidence is
-    what gives way, never history or the fetch reserve, and a smaller share is logged."""
+    evidence and the fetch reserve. With ``whole_read`` (the server reads one record for the turn, on a fixed-tool
+    profile) the share also leaves that read (`whole_fetch_tokens`) the low-water room. Evidence is what gives way,
+    never history or the fetch reserve, and a smaller share is logged; the caller shows at least one passage
+    (`passages_from_units`' ``first_max_tokens``)."""
     budget = turn_profile(context).budget
     state = getattr(context, "tool_state", None) or {}
     room = state.get(MESSAGE_BUDGET_STATE_KEY)
@@ -159,10 +175,9 @@ def evidence_share(context: AgentContext | Any, request_text: str) -> int | None
     free = room - history - request - _TURN_FRAMING_TOKENS
     reserve = budget.fetch_tokens or 0
     share = max(0, min(budget.evidence_tokens, free - reserve))
-    if getattr(context, "needs_whole_document", False) and fixed_tool_turn(context):
-        # The whole read takes the room a tool result may keep (under the low-water mark, as `fetch_tokens_left`
-        # measures it); the evidence gives way, lowest-ranked passages first, but keeps enough to show which
-        # document to read (its ref).
+    if whole_read and fixed_tool_turn(context):
+        # The read takes the room a tool result may keep (under the low-water mark, as `fetch_tokens_left` measures
+        # it); the evidence gives way, lowest-ranked passages first, down to a floor.
         from app.agent_loop_lib.context.watermark import LOW_WATER_FRACTION
 
         kept = int(room * (1 - LOW_WATER_FRACTION)) - history - request - _TURN_FRAMING_TOKENS

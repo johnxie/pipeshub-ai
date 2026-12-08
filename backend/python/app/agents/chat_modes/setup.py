@@ -751,32 +751,61 @@ WHOLE_DOCUMENT_HINT = (
 
 # Opens a whole-record read the server placed in the first call: the model has it and need not fetch it again.
 WHOLE_READ_NOTE = "[This document was read for this request, from its start or by what the request asks for:]"
-# A request about more than one document: no single record is read for it.
-_COMPARISON_RE = re.compile(r"\b(?:compar(?:e[sd]?|ing|ison)|versus|vs\.?|differ(?:s|ence|ences|ent)?|both)\b", re.IGNORECASE)
+# A request about more than one document, by its wording: no single record is read for it.
+_MULTI_TARGET_RE = re.compile(
+    r"\b(?:compar(?:e[sd]?|ing|isons?)|contrast(?:s|ed|ing)?|versus|vs\.?|differ(?:s|ence|ences|ent)?|both|either|"
+    r"against|relat(?:es|ed|ing|ion|ionship) (?:to|with|between)|side[- ]by[- ]side|which is (?:better|worse|best)|"
+    r"each of)\b",
+    re.IGNORECASE,
+)
+# A word that names a document. Two of them in one request name two documents ("the plan and the report").
+_DOCUMENT_NOUN_RE = re.compile(
+    r"\b(?:plans?|reports?|agreements?|contracts?|registers?|manuals?|policy|policies|minutes|packs?|standards?|"
+    r"handbooks?|guides?|specifications?|memos?|letters?|reviews?|charters?|invoices?|proposals?|documents?|files?|"
+    r"spreadsheets?|decks?|presentations?|postmortems?|roadmaps?|budgets?|briefs?)\b",
+    re.IGNORECASE,
+)
+# A clear target: the first passage's record holds at least this share of the passages the retrieval returned, and
+# no other record holds more than half as many.
+_TARGET_SHARE = 0.6
 
 
-def _whole_read_target(context: AgentContext, request: str, passages: list[ShownPassage]) -> str | None:
-    """The one record a whole-document request is about: the record of the first passage shown, when it holds more
-    than half of the passages and the request compares nothing. Refs resolve through this turn's evidence
-    (`record_ids_for_refs`). None: no single clear target, and the model keeps the fetch tool."""
-    from app.agents.agent_loop.private_turn import record_ids_for_refs
-
-    if _COMPARISON_RE.search(request):
+def _whole_read_target(request: str, records: list[str]) -> str | None:
+    """The one record a whole-document request is about, judged on the passages the retrieval returned
+    (``records``: their record ids, most relevant first), before the evidence budget or the read cut them: the first
+    passage's record, when it holds at least 60 % of them and no other record more than half as many, and the
+    request names one document and compares nothing. None: no single clear target, and the model keeps the fetch
+    tool."""
+    if not records or _MULTI_TARGET_RE.search(request) or len(_DOCUMENT_NOUN_RE.findall(request)) > 1:
         return None
-    # A ref that does not resolve (refused, or returned as it is off a fixed-tool profile) names no record.
-    records = [
-        ids[0] if ids and ids[0] != p.ref else None
-        for p, ids in ((p, record_ids_for_refs(context, [p.ref])[0]) for p in passages)
-    ]
-    top = records[0] if records else None
-    return top if top is not None and 2 * records.count(top) > len(records) else None
+    top = records[0]
+    counts = sorted((records.count(r) for r in set(records) if r != top), reverse=True)
+    held = records.count(top)
+    if held < _TARGET_SHARE * len(records) or (counts and 2 * counts[0] > held):
+        return None
+    return top
+
+
+def _unit_records(units: list[dict[str, Any]]) -> list[str]:
+    """The record id of each passage the retrieval returned, most relevant first, one per block link (as the evidence
+    counts them): the whole set, before the evidence budget or the read cut it."""
+    seen: set[str] = set()
+    records: list[str] = []
+    for unit in units:
+        url = unit.get("block_web_url")
+        record_id = (unit.get("metadata") or {}).get("recordId")
+        if url and record_id and url not in seen:
+            seen.add(url)
+            records.append(str(record_id))
+    return records
 
 
 async def read_whole_target(context: AgentContext, goal: Goal, *, log: logging.Logger) -> None:
     """Reads the record `_apply_private_prefetch` chose for a whole-document request into the person's message, so
     the first model call has it and no tool round-trip is needed: the same read as the model's ``mode="full"``
     fetch (the asker's access checked again, in order or ranked, within the turn's room, the "record continues"
-    line when cut). A read that returns nothing leaves the model the fetch tool, with the hint."""
+    line when cut). A read that returns nothing, or fails, leaves the model the fetch tool, with the hint: the turn
+    answers from its evidence as it would without the read."""
     from app.agents.actions.knowledge_graph.ops.fetch import (
         NO_ROOM_NOTE,
         execute_fetch_record,
@@ -787,14 +816,19 @@ async def read_whole_target(context: AgentContext, goal: Goal, *, log: logging.L
     record_id = state.pop(WHOLE_READ_TARGET_STATE_KEY, None)
     if not record_id:
         return
-    output, mapper = await execute_fetch_record(
-        context=context, virtual_records=state.setdefault("virtual_record_id_to_result", {}),
-        citation_ref_mapper=state.get("citation_ref_mapper"), record_ids=[record_id],
-        reason="Reading the document the request is about", whole_record=True,
-    )
-    if mapper is not None:
-        state["citation_ref_mapper"] = mapper
-    read = output.data if output.success and isinstance(output.data, str) and output.data != NO_ROOM_NOTE else None
+    read = None
+    try:
+        output, mapper = await execute_fetch_record(
+            context=context, virtual_records=state.setdefault("virtual_record_id_to_result", {}),
+            citation_ref_mapper=state.get("citation_ref_mapper"), record_ids=[record_id],
+            reason="Reading the document the request is about", whole_record=True,
+        )
+        if mapper is not None:
+            state["citation_ref_mapper"] = mapper
+        if output.success and isinstance(output.data, str) and output.data != NO_ROOM_NOTE:
+            read = output.data
+    except Exception as exc:  # the read is an addition to the turn: whatever fails in it must not fail the turn
+        log_failure(log, "prefetch.private_whole_read_failed", exc, include_error_text=False)
     part = f"{WHOLE_READ_NOTE}\n{read.strip()}" if read else WHOLE_DOCUMENT_HINT
     goal.attachment_text = f"{goal.attachment_text}\n\n{part}" if goal.attachment_text else part
     log.debug("prefetch.private whole_read=%s", bool(read))
@@ -837,13 +871,19 @@ def _apply_private_prefetch(
         notes.append(search_incomplete_constraint(prefetch_result.incomplete_notice, can_search=True))
     passages: list[ShownPassage] = []
     mapper = CitationRefMapper()
+    fixed_tools = fixed_tool_turn(context)
+    target = None
     if prefetch_result is not None and not prefetch_result.is_empty:
         mapper = context.tool_state.get("citation_ref_mapper") or prefetch_result.citation_ref_mapper
-        passages = passages_from_units(
-            prefetch_result.ranked_results or prefetch_result.final_results,
-            prefetch_result.virtual_record_id_to_result, mapper,
-            max_tokens=evidence_share(context, goal.request_text()),
-        )
+        units = prefetch_result.ranked_results or prefetch_result.final_results
+        records = prefetch_result.virtual_record_id_to_result
+        ordinary = evidence_share(context, goal.request_text())
+        if fixed_tools and context.needs_whole_document:
+            # Judged on the whole retrieval, before the evidence gives way to the read.
+            target = _whole_read_target(goal.request_text(), _unit_records(units))
+        share = evidence_share(context, goal.request_text(), whole_read=True) if target else ordinary
+        # At least one passage, so the model sees which document the turn is about; the read takes what is left.
+        passages = passages_from_units(units, records, mapper, max_tokens=share, first_max_tokens=ordinary)
         context.tool_state["final_results"] = [
             *context.tool_state.get("final_results", []), *prefetch_result.final_results,
         ]
@@ -859,12 +899,10 @@ def _apply_private_prefetch(
         )
     context.tool_state[SHOWN_STATE_KEY] = passages
     hint = ""
-    fixed_tools = fixed_tool_turn(context)
     if fixed_tools and passages and context.needs_whole_document and _shows_part(context, passages, mapper):
         # A list or summary request shown only parts of its documents: the passages read like an answer and are not.
         # With one clear target the server reads it (`read_whole_target`); otherwise the model is told to.
         context.tool_state[PARTIAL_EVIDENCE_STATE_KEY] = True
-        target = _whole_read_target(context, goal.request_text(), passages)
         if target:
             context.tool_state[WHOLE_READ_TARGET_STATE_KEY] = target
         else:

@@ -92,8 +92,10 @@ def passages_from_units(
     mapper: CitationRefMapper,
     *,
     max_tokens: int | None,
+    first_max_tokens: int | None = None,
 ) -> list[ShownPassage]:
-    """This turn's evidence, most relevant first, kept within ``max_tokens`` (whole passages only).
+    """This turn's evidence, most relevant first, kept within ``max_tokens`` (whole passages only). The first passage
+    may use up to ``first_max_tokens`` when that is more, so a share smaller than one passage still shows one.
 
     Each passage is minted its id on the turn's mapper only when it is kept, so the ids the model can cite are
     exactly the passages it was shown.
@@ -109,7 +111,8 @@ def passages_from_units(
         record = records.get(unit.get("virtual_record_id") or "") or {}
         title = str(record.get("record_name") or (unit.get("metadata") or {}).get("recordName") or "")
         tokens = estimate_tokens(render_doc(mapper.peek_ref(url), title, text))
-        if max_tokens is not None and spent + tokens > max_tokens:
+        cap = max_tokens if shown or first_max_tokens is None or max_tokens is None else max(max_tokens, first_max_tokens)
+        if cap is not None and spent + tokens > cap:
             break
         spent += tokens
         seen.add(url)

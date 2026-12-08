@@ -212,13 +212,20 @@ class TestAWholeRecordRead:
         assert PARTIAL_READ_STATE_KEY not in context.tool_state
 
     async def test_no_room_left_for_a_whole_read_marks_the_answer_partial(self) -> None:
-        from app.agents.agent_loop.private_turn import FETCH_SPENT_STATE_KEY
+        from app.agents.actions.knowledge_graph.ops.fetch import NO_ROOM_NOTE
+        from app.agents.agent_loop.private_turn import (
+            FETCH_SPENT_STATE_KEY,
+            answered_from_part,
+            whole_fetch_tokens,
+        )
         from app.ai_mode.budget import STARTING_BUDGETS
 
         context = _private_context()
-        context.tool_state[FETCH_SPENT_STATE_KEY] = STARTING_BUDGETS["cpu"].fetch_tokens
-        await _fetch(context, [_text_record("b", 400, 400)], whole_record=True)
-        assert context.tool_state[PARTIAL_READ_STATE_KEY] is True
+        # The whole read's own size spent: nothing of the record can be shown.
+        context.tool_state[FETCH_SPENT_STATE_KEY] = whole_fetch_tokens(STARTING_BUDGETS["cpu"])
+        text = await _fetch(context, [_text_record("b", 400, 400)], whole_record=True)
+        assert text == NO_ROOM_NOTE and _shown(text, "b") == set()
+        assert context.tool_state[PARTIAL_READ_STATE_KEY] is True and answered_from_part(context)
 
 
 class TestTheAnswerSaysItIsPartial:
@@ -365,27 +372,26 @@ class TestAWholeReadsRoom:
         context = self._context(2_400, history=1_200, placed=2_000)
         assert fetch_tokens_left(context, whole=True) == CPU_FETCH
 
-    def test_a_whole_document_turn_shrinks_its_evidence_and_never_its_history(self) -> None:
-        from app.agents.agent_loop.private_turn import (
-            WHOLE_TURN_EVIDENCE_FLOOR_TOKENS,
-            evidence_share,
-        )
+    def test_a_server_read_shrinks_the_evidence_and_never_the_history(self) -> None:
+        from app.agents.agent_loop.private_turn import WHOLE_TURN_EVIDENCE_FLOOR_TOKENS, evidence_share
 
         request = "List every obligation in the register."
-        ordinary = evidence_share(self._context(2_400, history=1_200), request)
-        whole = evidence_share(self._context(2_400, history=1_200, whole=True), request)
-        assert ordinary == 1_200  # CPU evidence budget: there is room for it and the ordinary reserve
-        # 3,200 - 1,200 history - the request - 2,400 reserve - 64 framing leaves nothing: the evidence keeps its floor.
-        assert whole == WHOLE_TURN_EVIDENCE_FLOOR_TOKENS
-        # 70 % of 3,200 (the low-water room a whole read may use) - the request - 64 framing - a 1,200 whole read.
-        assert WHOLE_TURN_EVIDENCE_FLOOR_TOKENS < evidence_share(self._context(1_200, whole=True), request) < ordinary
-        # Off a fixed-tool profile nothing is reserved for a whole read.
+        ordinary = evidence_share(self._context(2_400, history=1_200, whole=True), request)
+        read = evidence_share(self._context(2_400, history=1_200, whole=True), request, whole_read=True)
+        assert ordinary == 1_200, "a whole-document turn without a server read keeps the ordinary share"
+        # 3,200 x 0.7 - 1,200 history - the request - 64 framing - 2,400 leaves nothing: the share is the floor.
+        assert read == WHOLE_TURN_EVIDENCE_FLOOR_TOKENS
+        # 70 % of 3,200 - the request - 64 framing - a 1,200 read.
+        assert WHOLE_TURN_EVIDENCE_FLOOR_TOKENS < evidence_share(
+            self._context(1_200, whole=True), request, whole_read=True) < ordinary
+        # Never more than an ordinary turn's share, floor or not.
+        assert evidence_share(self._context(2_400, history=2_400, whole=True), request, whole_read=True) == (
+            evidence_share(self._context(2_400, history=2_400), request))
+        # Off a fixed-tool profile nothing is reserved for a read.
         cloud = self._context(2_400, history=1_200, whole=True)
         cloud.tool_state[PROFILE_STATE_KEY] = CLOUD_PROFILE
-        assert evidence_share(cloud, request) is None or evidence_share(cloud, request) >= ordinary
-        # Never more than an ordinary turn's share, floor or not.
-        assert evidence_share(self._context(2_400, history=2_400, whole=True), request) == evidence_share(
-            self._context(2_400, history=2_400), request)
+        assert evidence_share(cloud, request, whole_read=True) is None or evidence_share(
+            cloud, request, whole_read=True) >= ordinary
 
     def test_without_a_message_budget_the_whole_size_alone_bounds_it(self) -> None:
         from app.agents.agent_loop.private_turn import fetch_tokens_left

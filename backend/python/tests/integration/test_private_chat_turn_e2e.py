@@ -27,6 +27,7 @@ from app.services.model_identity.call_context import (
     current_llm_purpose,
     peek_call_context,
 )
+from app.utils.chat_helpers import CitationRefMapper
 from tests.integration.test_agent_turn_limit_e2e import (
     _request,
     _ScriptedChatModel,
@@ -879,3 +880,163 @@ class TestNoExtraWorkOffTheCompactProfiles:
         ):
             sent = await run_golden(_CASES["list_request_fetches_by_ref"], _CONFIGS[mode])
         assert sent["model_calls"] == 3 and mapped == []
+
+
+def _sized_prefetch(order: str, words: int, items: int = 90) -> Any:  # noqa: ANN401
+    """Evidence from the action plan (A) and the audit report (B), ranked in ``order``, each passage about
+    ``words`` words: 70 is about 140 tokens, 180 about 340, 260 about 470 (sizes a real retriever returns, which the
+    short fixtures above do not)."""
+    vocab = "obligation party clause notice term supplier buyer payment delivery audit control risk owner due".split()
+
+    def text(prefix: str, i: int) -> str:
+        return f"{prefix} {i}: " + " ".join(vocab[(i * 7 + k) % len(vocab)] for k in range(words)) + "."
+
+    specs = {"A": ("rec-plan-0009", "Management Action Plan", "vr-plan", "Action"),
+             "B": ("rec-audit-0010", "Internal Audit Report", "vr-audit", "Finding")}
+
+    async def prefetch(**kwargs: Any) -> PrefetchResult:  # noqa: ANN401
+        mapper = kwargs.get("ref_mapper") or CitationRefMapper()
+        next_block = {"A": 3, "B": 5}
+        units = []
+        for key in order:
+            rid, name, vrid, prefix = specs[key]
+            i = next_block[key]
+            next_block[key] += 7
+            units.append({"virtual_record_id": vrid, "block_index": i, "block_type": "text", "content": text(prefix, i),
+                          "block_web_url": fx.build_block_web_url(fx.FRONTEND, rid, i),
+                          "metadata": {"recordId": rid, "recordName": name}})
+        records = {
+            vrid: {"id": rid, "record_name": name, "origin": "UPLOAD", "virtual_record_id": vrid,
+                   "frontend_url": fx.FRONTEND,
+                   "block_containers": {"blocks": [{"index": i, "type": "text", "data": text(prefix, i)}
+                                                   for i in range(items)], "block_groups": []}}
+            for rid, name, vrid, prefix in specs.values()
+        }
+        return PrefetchResult(formatted_context="shown", final_results=units, virtual_record_id_to_result=records,
+                              tool_records=list(records.values()), citation_ref_mapper=mapper, is_empty=False,
+                              ranked_results=units)
+
+    return prefetch
+
+
+class TestRealSizedPassages:
+    """Whole-document turns with passages of the sizes a real retriever returns: the evidence never drops to
+    nothing, a server read never hides the second of two documents, and a fault in the read never fails the turn."""
+
+    SUMMARY = "Summarize the management action plan."
+
+    @pytest.fixture(autouse=True)
+    def _gate(self) -> Any:  # noqa: ANN401
+        _RecordingGate.asked = []
+        with patch("app.utils.fetch_full_record.RecordReadGate", _RecordingGate):
+            yield
+
+    @pytest.mark.parametrize("words", [70, 180, 260])
+    @pytest.mark.parametrize("with_history", [False, True], ids=["first-turn", "history-at-cap"])
+    @pytest.mark.parametrize("query", [SUMMARY, "Who owns action 3 in the management action plan?"])
+    async def test_a_turn_always_shows_at_least_one_passage_and_fits(
+        self, words: int, with_history: bool, query: str, record_property: Any,  # noqa: ANN401
+    ) -> None:
+        from app.agents.chat_modes.setup import WHOLE_DOCUMENT_HINT, WHOLE_READ_NOTE
+
+        history = TestARealSizedCpuTurn()._history() if with_history else []
+        model = _Model()
+        await _turn({"query": query, "chatMode": "internal_search", "previousConversations": history}, model,
+                    prefetch=_sized_prefetch("AAAAA", words))
+        human = _humans(model.calls[0])[-1]
+        evidence = human.split(WHOLE_READ_NOTE)[0]
+        size = _prompt_tokens(model.calls[0], model.tool_dicts[0])
+        record_property("passages", evidence.count("<doc id="))
+        record_property("prompt_tokens", size)
+        assert evidence.count("<doc id=") >= 1, "never a turn with no evidence"
+        assert size <= CPU.max_prompt_tokens
+        if query == self.SUMMARY:
+            # The record is read, or the model is told to read it: never neither.
+            assert WHOLE_READ_NOTE in human or human.endswith(WHOLE_DOCUMENT_HINT)
+
+    @pytest.mark.parametrize("words", [70, 180])
+    @pytest.mark.parametrize(("query", "order"), [
+        ("List all actions in the management action plan and all findings in the internal audit report.", "AABABB"),
+        ("Summarize the management action plan.", "ABAB"),
+        ("Summarize the management action plan.", "AB"),
+        ("Contrast the management action plan with the internal audit report.", "AAAAB"),
+        ("Which is better, the management action plan or the internal audit report?", "AAAAB"),
+        ("Summarize how the management action plan relates to the internal audit report.", "AAAAB"),
+        ("Summarize the management action plan and the internal audit report side by side.", "AAAAB"),
+    ])
+    async def test_two_documents_or_a_split_are_never_read_as_one(self, words: int, query: str, order: str) -> None:
+        from app.agents.chat_modes.setup import WHOLE_READ_NOTE
+
+        model = _Model()
+        await _turn({"query": query, "chatMode": "internal_search"}, model, prefetch=_sized_prefetch(order, words))
+        assert WHOLE_READ_NOTE not in _humans(model.calls[0])[-1] and _RecordingGate.asked == []
+
+    async def test_a_clear_single_target_with_large_passages_is_read_beside_a_passage(self) -> None:
+        from app.agents.chat_modes.setup import WHOLE_READ_NOTE
+
+        model = _Model()
+        await _turn({"query": self.SUMMARY, "chatMode": "internal_search"}, model,
+                    prefetch=_sized_prefetch("AAAAB", 180, items=300))
+        human = _humans(model.calls[0])[-1]
+        evidence, read = human.split(WHOLE_READ_NOTE)
+        assert evidence.count("<doc id=") >= 1 and "[record continues;" in read
+        assert "rec-plan-0009" not in human, "the read names the record by its ref"
+        assert _RecordingGate.asked == [["rec-plan-0009"]] and len(model.calls) == 1
+
+    async def test_a_fault_in_the_server_read_answers_from_the_evidence(self, caplog: pytest.LogCaptureFixture) -> None:
+        from app.agents.chat_modes.setup import WHOLE_DOCUMENT_HINT, WHOLE_READ_NOTE
+
+        model = _Model()
+        with (
+            patch("app.utils.chat_helpers.record_to_message_content", side_effect=RuntimeError("render broke")),
+            caplog.at_level(logging.WARNING),
+        ):
+            events = await _turn({"query": self.SUMMARY, "chatMode": "internal_search"}, model,
+                                 prefetch=_sized_prefetch("AAAAA", 70, items=300))
+        human = _humans(model.calls[0])[-1]
+        assert "RUN_FINISHED" in events and WHOLE_READ_NOTE not in human and human.endswith(WHOLE_DOCUMENT_HINT)
+        assert "<doc id=" in human
+        failures = [r for r in caplog.records if r.getMessage() == "prefetch.private_whole_read_failed"]
+        assert len(failures) == 1 and "render broke" not in caplog.text
+
+    async def test_a_continuation_after_the_server_read_reads_on(self) -> None:
+        from app.agents.actions.knowledge_graph.ops.fetch import REPEAT_WHOLE_READ_NOTE
+
+        class _Continue(_Model):
+            def _next(self, messages: list[BaseMessage]) -> AIMessage:
+                self.calls.append(list(messages))
+                if len(self.calls) == 1:
+                    ref = _DOC_REF.findall(_humans(messages)[-1])[0]
+                    return AIMessage(content="", tool_calls=[
+                        {"name": FETCH_TOOL, "args": {"record_ids": [ref], "start_block": 200}, "id": "c1"}])
+                return AIMessage(content="Done.")
+
+        model = _Continue()
+        await _turn({"query": self.SUMMARY, "chatMode": "internal_search"}, model,
+                    prefetch=_sized_prefetch("AAAAA", 70, items=300))
+        tool = _text(model.calls[1][-1])
+        assert REPEAT_WHOLE_READ_NOTE not in tool and "Action 2" in tool
+        assert "rec-plan-0009" not in tool
+
+    async def test_a_denied_fetch_by_ref_names_the_ref_not_the_record(self) -> None:
+        class _Denied(_RecordingGate):
+            async def decide_grants(self, ids: list[str]) -> dict[str, Any]:
+                from harness_core.knowledge.publications import ReadGrant
+
+                _RecordingGate.asked.append(list(ids))
+                return {rid: ReadGrant("denied") for rid in ids}
+
+        class _Fetch(_Model):
+            def _next(self, messages: list[BaseMessage]) -> AIMessage:
+                self.calls.append(list(messages))
+                if len(self.calls) == 1:
+                    return AIMessage(content="", tool_calls=[
+                        {"name": FETCH_TOOL, "args": {"record_ids": ["ref1"]}, "id": "c1"}])
+                return AIMessage(content="Done.")
+
+        model = _Fetch()
+        with patch("app.utils.fetch_full_record.RecordReadGate", _Denied):
+            await _turn({"query": "Who owns action 3 in the management action plan?", "chatMode": "internal_search"},
+                        model, prefetch=_sized_prefetch("AB", 70))
+        tool = _text(model.calls[1][-1])
+        assert "rec-plan-0009" not in tool and "ref1" in tool and _RecordingGate.asked == [["rec-plan-0009"]]
