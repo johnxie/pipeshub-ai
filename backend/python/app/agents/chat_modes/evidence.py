@@ -86,6 +86,27 @@ def _unit_blocks(unit: Mapping[str, Any], url: str) -> tuple[tuple[str, str], ..
     return blocks if len(blocks) > 1 else ()
 
 
+# The least a trimmed passage keeps: below this it would show a title and a sliver, not evidence.
+_MIN_TRIMMED_TOKENS: Final = 40
+_TRIM_MARK: Final = " …"
+
+
+def _trimmed(ref: str, title: str, text: str, max_tokens: int) -> str | None:
+    """The longest start of ``text`` whose rendered passage (with a trim mark) fits ``max_tokens``; None when even a
+    useful start does not fit."""
+    low, high = 0, len(text)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if estimate_tokens(render_doc(ref, title, text[:mid].rstrip() + _TRIM_MARK)) <= max_tokens:
+            low = mid
+        else:
+            high = mid - 1
+    kept = text[:low].rstrip()
+    if not kept or estimate_tokens(kept) < _MIN_TRIMMED_TOKENS:
+        return None
+    return kept + _TRIM_MARK
+
+
 def passages_from_units(
     units: Iterable[Mapping[str, Any]],
     records: Mapping[str, Mapping[str, Any]],
@@ -93,9 +114,13 @@ def passages_from_units(
     *,
     max_tokens: int | None,
     first_max_tokens: int | None = None,
+    keep: int = 1,
+    trim_first: bool = False,
 ) -> list[ShownPassage]:
-    """This turn's evidence, most relevant first, kept within ``max_tokens`` (whole passages only). The first passage
-    may use up to ``first_max_tokens`` when that is more, so a share smaller than one passage still shows one.
+    """This turn's evidence, in the order given, kept within ``max_tokens`` (whole passages only). The first ``keep``
+    passages may use up to ``first_max_tokens`` together when that is more, so a share smaller than the passages a
+    turn must show still shows them. With ``trim_first``, a first passage larger than that is cut to fit (its start,
+    marked), rather than showing nothing.
 
     Each passage is minted its id on the turn's mapper only when it is kept, so the ids the model can cite are
     exactly the passages it was shown.
@@ -111,12 +136,20 @@ def passages_from_units(
         record = records.get(unit.get("virtual_record_id") or "") or {}
         title = str(record.get("record_name") or (unit.get("metadata") or {}).get("recordName") or "")
         tokens = estimate_tokens(render_doc(mapper.peek_ref(url), title, text))
-        cap = max_tokens if shown or first_max_tokens is None or max_tokens is None else max(max_tokens, first_max_tokens)
+        cap = max_tokens
+        if len(shown) < keep and first_max_tokens is not None and max_tokens is not None:
+            cap = max(max_tokens, first_max_tokens)
+        blocks = _unit_blocks(unit, url)
         if cap is not None and spent + tokens > cap:
-            break
+            cut = _trimmed(mapper.peek_ref(url), title, text, cap) if trim_first and not shown else None
+            if cut is None:
+                break
+            text = cut
+            blocks = tuple(block for block in blocks if block[1] in text)
+            tokens = estimate_tokens(render_doc(mapper.peek_ref(url), title, text))
         spent += tokens
         seen.add(url)
-        shown.append(ShownPassage(mapper.get_or_create_ref(url), title, text, tokens, _unit_blocks(unit, url)))
+        shown.append(ShownPassage(mapper.get_or_create_ref(url), title, text, tokens, blocks))
     return shown
 
 

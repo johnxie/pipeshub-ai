@@ -33,6 +33,8 @@ HISTORY_TOKENS_STATE_KEY: Final = "private_history_tokens"
 PLACED_TOKENS_STATE_KEY: Final = "private_placed_tokens"
 # The record a whole-document request is about, read by the server into the first model call (`setup.py`).
 WHOLE_READ_TARGET_STATE_KEY: Final = "private_whole_read_target"
+# What a server-read turn restores when the read returns nothing: the ordinary evidence (`setup.py`).
+WHOLE_READ_FALLBACK_STATE_KEY: Final = "private_whole_read_fallback"
 # Set when a fetch meant to read a whole record stopped before its end: the answer then covers only part of it.
 PARTIAL_READ_STATE_KEY: Final = "private_partial_read"
 # Set when a request that needs whole documents was shown only parts of them: an answer given without a fetch then
@@ -285,7 +287,7 @@ async def seed_private_history(agent: Agent, context: AgentContext, profile: Cha
 __all__ = [
     "FETCH_SPENT_STATE_KEY", "HISTORY_TOKENS_STATE_KEY", "MESSAGE_BUDGET_STATE_KEY", "PARTIAL_ANSWER_NOTE",
     "PARTIAL_EVIDENCE_STATE_KEY", "PARTIAL_READ_STATE_KEY", "PLACED_TOKENS_STATE_KEY", "PROFILE_STATE_KEY",
-    "SHOWN_STATE_KEY", "WHOLE_READ_TARGET_STATE_KEY",
+    "SHOWN_STATE_KEY", "WHOLE_READ_FALLBACK_STATE_KEY", "WHOLE_READ_TARGET_STATE_KEY",
     "answered_from_part", "evidence_share", "fetch_chars_within", "fetch_tokens_left", "note_fetch_spent", "private_stream_text",
     "record_ids_for_refs", "seed_private_history", "shown_record_ids", "turn_profile", "whole_fetch_tokens", "with_partial_note",
 ]

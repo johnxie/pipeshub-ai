@@ -1040,3 +1040,93 @@ class TestRealSizedPassages:
                         model, prefetch=_sized_prefetch("AB", 70))
         tool = _text(model.calls[1][-1])
         assert "rec-plan-0009" not in tool and "ref1" in tool and _RecordingGate.asked == [["rec-plan-0009"]]
+
+
+def _shown_records(human: str) -> str:
+    """The evidence's passages as record letters, in order (A: the plan, B: the audit report)."""
+    from app.agents.chat_modes.setup import WHOLE_READ_NOTE
+
+    blocks = human.split(WHOLE_READ_NOTE)[0].split("<doc ")[1:]
+    return "".join("A" if 'title="Management Action Plan"' in "<doc " + b else "B" for b in blocks)
+
+
+class TestServerReadKeepsTheOtherRecords:
+    """A server read never hides a second record the retrieval gave a real share, falls back to the ordinary
+    evidence when it reads nothing, and a whole-document turn without a read keeps the ordinary evidence."""
+
+    SUMMARY = "Summarize the management action plan."
+
+    @pytest.fixture(autouse=True)
+    def _gate(self) -> Any:  # noqa: ANN401
+        _RecordingGate.asked = []
+        with patch("app.utils.fetch_full_record.RecordReadGate", _RecordingGate):
+            yield
+
+    async def _human(self, query: str, order: str, words: int = 70) -> tuple[str, int]:
+        model = _Model()
+        await _turn({"query": query, "chatMode": "internal_search"}, model, prefetch=_sized_prefetch(order, words))
+        return _humans(model.calls[0])[-1], len(model.calls)
+
+    @pytest.mark.parametrize("words", [70, 180, 260])
+    async def test_a_record_with_a_fifth_of_the_retrieval_keeps_its_best_passage_beside_the_read(
+        self, words: int,
+    ) -> None:
+        from app.agents.chat_modes.setup import WHOLE_READ_NOTE
+
+        human, _ = await self._human(self.SUMMARY, "AAAAAAABBB", words)
+        assert WHOLE_READ_NOTE in human and _RecordingGate.asked == [["rec-plan-0009"]]
+        assert "B" in _shown_records(human), "the audit report (30 % of the retrieval) is still shown"
+
+    async def test_a_small_second_record_may_give_way_to_the_read(self) -> None:
+        human, _ = await self._human(self.SUMMARY, "AAAAAAAAAB", 180)
+        assert "B" not in _shown_records(human) and _RecordingGate.asked == [["rec-plan-0009"]]
+
+    async def test_a_whole_document_turn_without_a_read_keeps_the_ordinary_evidence(self) -> None:
+        # 60 % A but B more than half of A: no target. The evidence is what a pinpoint question gets, not shrunk.
+        whole, _ = await self._human(self.SUMMARY, "AABAB", 180)
+        pinpoint, _ = await self._human("Who owns action 3 in the management action plan?", "AABAB", 180)
+        assert _RecordingGate.asked == []
+        assert _shown_records(whole) == _shown_records(pinpoint) and len(_shown_records(whole)) >= 3
+
+    async def test_the_target_is_judged_on_the_whole_retrieval_not_its_first_passages(self) -> None:
+        from app.agents.chat_modes.setup import WHOLE_READ_NOTE
+
+        human, _ = await self._human(self.SUMMARY, "AABBBBBB")
+        assert WHOLE_READ_NOTE not in human and _RecordingGate.asked == []
+
+    @pytest.mark.parametrize("words", [70, 180, 260])
+    async def test_a_denied_read_falls_back_to_the_ordinary_evidence(self, words: int) -> None:
+        from app.agents.chat_modes.setup import WHOLE_DOCUMENT_HINT, WHOLE_READ_NOTE
+
+        class _Denied(_RecordingGate):
+            async def decide_grants(self, ids: list[str]) -> dict[str, Any]:
+                from harness_core.knowledge.publications import ReadGrant
+
+                _RecordingGate.asked.append(list(ids))
+                return {rid: ReadGrant("denied") for rid in ids}
+
+        with patch("app.utils.fetch_full_record.RecordReadGate", _Denied):
+            denied, _ = await self._human(self.SUMMARY, "AAAAAAAA", words)
+        # The same evidence a turn that never meant to read gets (a pinpoint question over the same retrieval).
+        ordinary, _ = await self._human("Who owns action 3 in the management action plan?", "AAAAAAAA", words)
+        assert _RecordingGate.asked[0] == ["rec-plan-0009"] and WHOLE_READ_NOTE not in denied
+        assert denied.endswith(WHOLE_DOCUMENT_HINT)
+        assert denied.count("<doc id=") == ordinary.count("<doc id=")
+
+
+class TestAPassageLargerThanTheShare:
+    """A compact turn whose first passage is larger than its whole evidence share shows its start, trimmed and
+    marked, under its ref; cloud and gpu_large keep what they did (`test_chat_turn_off_compact_golden.py`)."""
+
+    @pytest.mark.parametrize("query", ["Who owns action 3 in the management action plan?",
+                                       "Summarize the management action plan."])
+    async def test_its_start_is_shown(self, query: str) -> None:
+        model = _Model()
+        with patch("app.utils.fetch_full_record.RecordReadGate", _OwnGate):
+            await _turn({"query": query, "chatMode": "internal_search"}, model, prefetch=_sized_prefetch("AB", 900))
+        human = _humans(model.calls[0])[-1]
+        first = human.split("<doc ", 1)[1].split("</doc>", 1)[0]
+        assert human.count("<doc id=") >= 1 and first.rstrip().endswith("…")
+        assert re.match(r'id="ref\d+" title="Management Action Plan"', first)
+        assert "Action 3:" in first
+        assert _prompt_tokens(model.calls[0], model.tool_dicts[0]) <= CPU.max_prompt_tokens
