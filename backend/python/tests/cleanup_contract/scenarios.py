@@ -881,7 +881,7 @@ async def taxonomy_write_with_a_racing_delete(ctx: Ctx, w: World) -> None:
                 await graph_for(a).delete_nodes_and_edges([rec], W.RECORDS)
                 done.append(True)
                 return
-            except Exception as exc:  # noqa: BLE001 - the store's conflict error: the caller retries
+            except Exception as exc:  # the store's conflict error: the caller retries
                 attempts.append(type(exc).__name__)
                 await asyncio.sleep(1)
 
@@ -897,7 +897,7 @@ async def taxonomy_write_with_a_racing_delete(ctx: Ctx, w: World) -> None:
     with patch.object(writer, "_reconcile_edges", reconcile_while_holding):
         try:
             await writer.write_taxonomy(rec, SemanticMetadata(topics=["linked"]))
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             write_failed.append(str(exc))
     assert racing, "the write never reached its hub edges"
     racing[0].join(timeout=180)
