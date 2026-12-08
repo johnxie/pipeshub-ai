@@ -49,7 +49,6 @@ from app.plugins.telemetry.v3.sender import (
     V3Target,
     contract_mode,
 )
-from app.utils import error_class
 from app.utils.logging_fields import log_event, log_once
 from app.utils.request_context import (
     HEADER_REQUEST_ID,
@@ -217,6 +216,9 @@ class MetricsPusher:
                 raise
             except Exception as e:
                 quiet = not log_once(f"telemetry.pusher:failed:{type(e).__name__}", FAILURE_LOG_REPEAT_S)
+                # Imported here: at module import it would load the HTTP and resource-governor stack into the sandbox broker.
+                from app.utils import error_class
+
                 # No error text: an HTTP client's or the config store's message can quote what the remote sent.
                 error_class.log_failure(
                     self._logger, "telemetry.push.failed", e,
@@ -287,6 +289,8 @@ class MetricsPusher:
 
     def _log_rejected(self, event: str, resp: aiohttp.ClientResponse, **fields: object) -> None:
         # Status and content type only: the body is the remote's text (a proxy's HTML error page), never logged.
+        from app.utils import error_class  # imported late, as in _run
+
         cls = error_class.classify_error(resp.status)
         loud = log_once(f"telemetry.pusher:{event}:{resp.status}", FAILURE_LOG_REPEAT_S)
         log_event(
