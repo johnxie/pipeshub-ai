@@ -9,6 +9,7 @@ import pytest
 
 from app.connectors.core.registry.filters import FilterCollection, SyncFilterKey
 from app.connectors.sources.github_teams.pins import PinError
+from app.connectors.sources.github.connector import GithubConnector
 from app.connectors.sources.github_teams.repos import ReposSync
 from app.modules.parsers.code_parser.path_policy import (
     EXCLUDE_MEANING_VERSION,
@@ -101,6 +102,18 @@ class TestPinnedRuns:
         assert sync._full_sync.await_args.args[1] == A
         c.data_source.get_branch.assert_not_awaited()
         assert _checkpoint(c)["last_commit_sha"] == A and _checkpoint(c)["default_branch"] == "pin:v1"
+
+    async def test_a_pin_on_an_empty_repository_is_a_failed_run_not_nothing_to_sync(self) -> None:
+        """An unpinned empty repository is nothing to sync (a clean True). A pin names a commit or tag that must exist, so on a repository with
+        no commit it is a failure: the run returns False, the project reports the repository as "did not sync completely", and nothing is pruned."""
+        c = _connector(FakeGitRepo(), _filters(pins=["acme/widgets@v1"]))
+        sync = _sync(c)
+
+        assert await sync.run(make_repo()) is False
+
+        sync._full_sync.assert_not_awaited()
+        sync._incremental_sync.assert_not_awaited()
+        assert not c._store
 
     async def test_the_branch_moving_on_changes_nothing_for_a_pinned_repository(self) -> None:
         git = _git()
@@ -747,3 +760,36 @@ class TestTheContentRetryIsGuardedLikeTheFirstRead:
             await sync.fetch_code_file_content(record)
 
         assert raised.value.status_code == 503
+
+
+class TestThePersonalConnectorRunsPinsAndIncludesToo:
+    """The personal GitHub connector shares ``ReposSync`` with the team connector, so its own instance must pin and include the same way."""
+
+    @staticmethod
+    def _personal(git: FakeGitRepo, filters: FilterCollection) -> GithubConnector:
+        connector = GithubConnector(MagicMock(), MagicMock(), MagicMock(), MagicMock(), "c-1", "personal", "u-1")
+        shared = _connector(git, filters)           # its data source, sync point and wiring, as the team tests build them
+        for name in ("data_source", "runtime", "record_sync_point", "sync_filters"):
+            setattr(connector, name, getattr(shared, name))
+        connector.repos._full_sync = AsyncMock(return_value=True)
+        connector.repos._incremental_sync = AsyncMock(return_value=True)
+        connector.repos._load_linguist_exclusions = AsyncMock(return_value=None)
+        connector.repos._record_synced_commit = AsyncMock()
+        connector._store = shared._store
+        return connector
+
+    async def test_a_pin_syncs_the_pinned_commit_and_never_reads_the_branch(self) -> None:
+        c = self._personal(_git(), _filters(pins=["acme/widgets@v1"]))
+
+        assert await c.repos.run(make_repo()) is True
+
+        assert c.repos._full_sync.await_args.args[1] == A
+        c.data_source.get_branch.assert_not_awaited()
+        assert next(v for k, v in c._store.items() if "1001-code-repository" in k)["default_branch"] == "pin:v1"
+
+    async def test_include_paths_narrow_the_listing_policy(self) -> None:
+        c = self._personal(_git(), _filters(pins=["acme/widgets@v1"], includes=["acme/widgets:chrome/"]))
+
+        assert await c.repos.run(make_repo()) is True
+
+        assert c.repos._policy.include_specs
