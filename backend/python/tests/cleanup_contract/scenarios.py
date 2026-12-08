@@ -849,6 +849,60 @@ async def taxonomy_write_record_deleted(ctx: Ctx, w: World) -> None:
     same(await touching(g, W.RECORDS, rec), [])
 
 
+async def taxonomy_write_with_a_racing_delete(ctx: Ctx, w: World) -> None:
+    """A record deleted while its classification is being written leaves nothing behind. The delete is issued from a second
+    connection once the write holds the record (the lock comes before the hub edges). Either the delete lands first and the write
+    fails "not found" with nothing committed, or it waits on the lock, the write commits, and the delete then removes the record
+    with every edge it has, the taxonomy edges the committed write added included. A delete that meets the store's lock timeout
+    or deadlock detection is retried by its caller, as the deletion jobs do."""
+    import asyncio
+    import logging
+    import threading
+
+    from app.models.blocks import SemanticMetadata
+    from app.modules.transformers.graphdb import GraphDBTransformer
+
+    a = w.orgs["A"]
+    g = ctx.graph(a)
+    rec = w.k("A", "classified")
+    writer = GraphDBTransformer(g, logging.getLogger("cleanup-contract-classify"))
+    original = writer._reconcile_edges
+    racing: list[threading.Thread] = []
+    done: list[bool] = []
+    attempts: list[str] = []
+
+    async def delete(graph_for: Callable[[str], IGraphDBProvider]) -> None:
+        for _ in range(8):
+            try:
+                await graph_for(a).delete_nodes_and_edges([rec], W.RECORDS)
+                done.append(True)
+                return
+            except Exception as exc:  # noqa: BLE001 - the store's conflict error: the caller retries
+                attempts.append(type(exc).__name__)
+                await asyncio.sleep(1)
+
+    async def reconcile_while_holding(*args: Any, **kwargs: Any) -> None:  # noqa: ANN401
+        if not racing:
+            thread = threading.Thread(target=lambda: ctx.aside(delete), daemon=True)
+            racing.append(thread)
+            thread.start()
+            await asyncio.sleep(1.5)
+        await original(*args, **kwargs)
+
+    write_failed: list[str] = []
+    with patch.object(writer, "_reconcile_edges", reconcile_while_holding):
+        try:
+            await writer.write_taxonomy(rec, SemanticMetadata(topics=["linked"]))
+        except Exception as exc:  # noqa: BLE001
+            write_failed.append(str(exc))
+    assert racing, "the write never reached its hub edges"
+    racing[0].join(timeout=180)
+    assert not racing[0].is_alive() and done, f"the delete did not complete (write: {write_failed}; delete attempts: {attempts})"
+    assert all("not found" in m for m in write_failed), f"the write failed for another reason: {write_failed}"
+    assert not await exists(g, W.RECORDS, rec)
+    same(await touching(g, W.RECORDS, rec), [])
+
+
 async def dangling_edges(ctx: Ctx, w: World) -> None:
     """The dangling-edge sweep removes an edge whose node is gone, once it is older than the cutoff; a newer one and
     every edge whose ends exist stay; a dry run removes nothing. Neo4j never keeps such an edge, so it finds none."""
@@ -952,6 +1006,7 @@ SCENARIOS: tuple[Scenario, ...] = (
     Scenario("knowledge_cleanup", ("agents",), knowledge_cleanup),
     Scenario("late_write_records", ("late_writes",), late_write_records),
     Scenario("taxonomy_write_record_deleted", ("orphans",), taxonomy_write_record_deleted, extra=_classified),
+    Scenario("taxonomy_write_with_a_racing_delete", ("orphans",), taxonomy_write_with_a_racing_delete, extra=_classified),
     Scenario("dangling_edges", ("orphans",), dangling_edges),
 )
 
