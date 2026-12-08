@@ -106,6 +106,12 @@ def permission_edge_delete_exemptions_extra() -> dict[str, str]:
     return {}
 
 
+def http_session_exemptions_extra() -> frozenset[str]:
+    """Modules (paths under ``app/``) that open an aiohttp session without ``aiohttp_tracing``, beside the shared ones
+    ``tests/unit/utils/test_http_client_events.py`` lists: a usage sender's own requests are not usage."""
+    return frozenset()
+
+
 def chat_loop_dirs_extra() -> tuple[str, ...]:
     """Directories under ``app/`` holding this build's own agent modules and routes, where a chat run's tools also
     come from: ``tests/unit/modules/agents/privacy/test_every_tool_has_a_class.py`` checks that none of them imports

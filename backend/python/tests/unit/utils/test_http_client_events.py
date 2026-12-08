@@ -14,6 +14,7 @@ from app.services.base_client import BaseServiceClient
 from app.sources.client.http.http_client import HTTPClient
 from app.sources.client.http.http_request import HTTPRequest
 from app.utils import http_client_events
+from tests.support import edition_defaults
 from tests.support.platform_event_capture import captured_events, facts
 
 SECRET = "SEEDED-path-and-token"
@@ -219,7 +220,7 @@ class TestSessionsOpenedOutsideTheWrappers:
                 following = text[found.end():found.end() + 80].lstrip()
                 if not following.startswith("**aiohttp_tracing(") and "``" not in found.group(0):
                     silent.add(path.relative_to(app).as_posix())
-        assert silent - elsewhere == set()
+        assert silent - elsewhere - edition_defaults.http_session_exemptions_extra() == set()
 
 
 class TestRequestsLibrary:
