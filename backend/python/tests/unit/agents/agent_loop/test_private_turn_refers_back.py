@@ -22,6 +22,19 @@ from app.agents.agent_loop.private_turn import refers_back
     "dusra document list karo",
     "uske baare mein sab batao",
     "iske baare mein poora summary do",
+    # Further forms: Hinglish, Devanagari, English.
+    "isko detail mein samjhao",
+    "ye wala document ka summary",
+    "upar wali report ka summary do",
+    "pehle wali file ka summary do",
+    "unka summary do",
+    "vo wali file",
+    "वही रिपोर्ट पूरी बताओ",
+    "उसी का सारांश दो",
+    "इसका सारांश दो",
+    "उनके सारे निष्कर्ष बताओ",
+    "Same for the audit.",
+    "Can you expand on point 4?",
 ])
 def test_a_follow_up_leans_on_the_conversation(request_text: str) -> None:
     assert refers_back(request_text)

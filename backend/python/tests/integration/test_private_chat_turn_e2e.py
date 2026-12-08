@@ -1330,3 +1330,44 @@ class TestThePartialAnswerNote:
                              prefetch=_sized_prefetch("AAAAAAAA", 70, items=6))
         assert _RecordingGate.asked == [["rec-plan-0009"]], "the whole record was read"
         assert PARTIAL_ANSWER_NOTE not in events["RUN_FINISHED"][0]["result"]["answer"]
+
+
+class TestHindiWholeDocumentRequests:
+    """A Devanagari or Hinglish summary or list request is a whole-document request on a cpu turn: it gets the server
+    read and the note, as the English one does."""
+
+    @pytest.fixture(autouse=True)
+    def _gate(self) -> Any:  # noqa: ANN401
+        _RecordingGate.asked = []
+        with patch("app.utils.fetch_full_record.RecordReadGate", _RecordingGate):
+            yield
+
+    @pytest.mark.parametrize("request_text", [
+        "प्रबंधन कार्य योजना का पूरा सारांश दो",
+        "management action plan ke saare actions batao",
+    ])
+    async def test_it_gets_the_read_and_the_note(self, request_text: str) -> None:
+        from app.agents.agent_loop.private_turn import PARTIAL_ANSWER_NOTE
+
+        model = _Model()
+        events = await _turn({"query": request_text, "chatMode": "internal_search"}, model,
+                             prefetch=_sized_prefetch("AAAAAAAA", 70, items=60))
+        assert _RecordingGate.asked == [["rec-plan-0009"]] and len(model.calls) == 1
+        assert events["RUN_FINISHED"][0]["result"]["answer"].rstrip().splitlines()[-1].startswith(PARTIAL_ANSWER_NOTE)
+
+
+class TestTheNoteCountsWhatIsShown:
+    async def test_after_a_denied_read_the_note_counts_the_restored_evidence(self) -> None:
+        class _Denied(_RecordingGate):
+            async def decide_grants(self, ids: list[str]) -> dict[str, Any]:
+                from harness_core.knowledge.publications import ReadGrant
+
+                return {rid: ReadGrant("denied") for rid in ids}
+
+        model = _Model()
+        with patch("app.utils.fetch_full_record.RecordReadGate", _Denied):
+            events = await _turn({"query": "Summarize the management action plan.", "chatMode": "internal_search"},
+                                 model, prefetch=_sized_prefetch("AAAAAAAA", 70, items=90))
+        shown = _shown_records(_humans(model.calls[0])[-1]).count("A")
+        last = events["RUN_FINISHED"][0]["result"]["answer"].rstrip().splitlines()[-1]
+        assert f"({shown} of 90 sections)" in last, (shown, last)

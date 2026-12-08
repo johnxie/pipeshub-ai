@@ -45,7 +45,7 @@ WHOLE_READ_SHARE: Final = 0.75
 _REFERS_BACK_RE: Final = re.compile(
     r"^\s*(?:and|also|but|so|then|what about|how about)\b|\b(?:that|those|it|its|them|they|their|the same|"
     r"the (?:other|former|latter|previous|second|first|third|last|above)|above|earlier|previous(?:ly)?|again|"
-    r"this one|that one)\b",
+    r"this one|that one|same (?:for|as|with)|expand on|more (?:on|about)|point \d+)\b",
     re.IGNORECASE,
 )
 # Set when a fetch meant to read a whole record stopped before its end: the answer then covers only part of it.
@@ -139,10 +139,37 @@ def evidence_ref_of_records(context: AgentContext | Any) -> dict[str, str]:  # n
 # `setup._title_tokens` splits them, so "उसमें" is one word and "us" never matches inside "status".
 _REFERS_BACK_WORDS: Final = frozenset({
     "उस", "इस", "उसमें", "इसमें", "वह", "वो", "पिछला", "पिछले", "दूसरा", "दूसरे", "और", "उसके", "इसके",
-    "woh", "wo", "us", "usme", "usmein", "isme", "ismein", "uska", "iska", "pichla", "pichhle", "doosra", "dusra",
-    "aur",
+    "इसका", "उसका", "इसकी", "उसकी", "उसी", "इसी", "वही", "यही", "उनके", "उनका", "उनकी", "इनके", "इनका", "यह",
+    "ये", "इसको", "उसको", "ऊपर", "पहले", "पहली", "पहला",
+    "woh", "wo", "vo", "us", "usme", "usmein", "isme", "ismein", "uska", "iska", "pichla", "pichhle", "doosra",
+    "dusra", "aur", "isko", "usko", "ye", "yeh", "upar", "pehle", "pehli", "pehla", "wahi", "vahi", "wohi", "usi",
+    "isi", "unka", "unke", "unki", "inka", "inke", "inki",
 })
 _REFERS_BACK_PAIRS: Final = frozenset({("uske", "baare"), ("iske", "baare")})
+
+
+# A request about a whole document in Hindi, in Devanagari and romanised (the English forms are the router's own
+# `needs_whole_document`): summary, all, every, list, key points, risks. Whole words, as `refers_back` reads them.
+_WHOLE_DOCUMENT_WORDS: Final = frozenset({
+    "सारांश", "पूरा", "पूरी", "पूरे", "सभी", "सब", "सूची", "जोखिम", "सार", "सारे", "सारी", "सारा", "हर", "प्रत्येक",
+    "संपूर्ण", "समस्त", "निचोड़",
+    "saransh", "poora", "pura", "poori", "puri", "poore", "pure", "sabhi", "sab", "saare", "saari", "saara", "sare",
+    "sari", "har", "soochi", "suchi", "jokhim", "saar", "khulasa", "sampurn",
+})
+_WHOLE_DOCUMENT_PAIRS: Final = frozenset({("मुख्य", "बिंदु"), ("mukhya", "bindu"), ("main", "points")})
+
+
+def whole_document_in_hindi(request_text: str) -> bool:
+    """Whether a Hindi or Hinglish request asks about a whole document ("पूरी रिपोर्ट का सारांश दो", "overview ki
+    saari obligations"): the router's own check reads English only. Used on fixed-tool Private turns only."""
+    words = _hindi_words(request_text)
+    return bool(_WHOLE_DOCUMENT_WORDS.intersection(words)) or any(p in _WHOLE_DOCUMENT_PAIRS for p in zip(words, words[1:]))
+
+
+def _hindi_words(text: str) -> list[str]:
+    import regex
+
+    return regex.findall(r"[\p{L}\p{M}\p{N}\u200d]+", text.casefold())
 
 
 def refers_back(request_text: str) -> bool:
@@ -150,9 +177,7 @@ def refers_back(request_text: str) -> bool:
     "उसमें section 3…"), in English, Hindi or Hinglish."""
     if _REFERS_BACK_RE.search(request_text):
         return True
-    import regex
-
-    words = regex.findall(r"[\p{L}\p{M}\p{N}\u200d]+", request_text.casefold())
+    words = _hindi_words(request_text)
     return bool(_REFERS_BACK_WORDS.intersection(words)) or any(pair in _REFERS_BACK_PAIRS for pair in zip(words, words[1:]))
 
 
@@ -421,6 +446,6 @@ __all__ = [
     "SHOWN_STATE_KEY", "WHOLE_READ_FALLBACK_STATE_KEY", "WHOLE_READ_HISTORY_STATE_KEY", "WHOLE_READ_SHARE",
     "WHOLE_READ_TARGET_STATE_KEY", "answered_from_part", "evidence_ref_of_records", "evidence_share",
     "fetch_chars_within", "fetch_tokens_left", "fixed_tool_turn", "history_for_read", "note_fetch_spent",
-    "private_stream_text", "record_ids_for_refs", "refers_back", "restore_history", "seed_private_history", "shown_record_ids",
+    "private_stream_text", "record_ids_for_refs", "refers_back", "restore_history", "whole_document_in_hindi", "seed_private_history", "shown_record_ids",
     "shrink_history_for_read", "turn_profile", "whole_fetch_tokens", "whole_read_room", "with_partial_note",
 ]
