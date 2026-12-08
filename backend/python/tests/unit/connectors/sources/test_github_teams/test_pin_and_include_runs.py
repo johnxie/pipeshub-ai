@@ -18,9 +18,9 @@ from app.modules.parsers.code_parser.path_policy import (
 )
 from tests.support.fake_github_git import FakeGitRepo
 from tests.unit.connectors.sources.test_github_teams.conftest import (
+    failed_response,
     make_mock_connector,
     make_repo,
-    failed_response,
     ok_response,
 )
 
